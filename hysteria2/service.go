@@ -179,6 +179,9 @@ func (s *Service[U]) Start(conn net.PacketConn) error {
 	}
 	options.DisableVersionNegotiationPackets = options.PacketCodec != nil
 	options.StatelessReset = options.PacketCodec == nil
+	if options.StatelessReset {
+		options.StatelessResetKey = statelessResetKey(s.userMap)
+	}
 	var (
 		transport *quic.Transport
 		punchConn *realm.PunchPacketConn

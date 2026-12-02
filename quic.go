@@ -39,6 +39,11 @@ type ListenOptions struct {
 	PacketCodec                      quic.PacketCodec
 	PacketInterceptor                func(b []byte, addr net.Addr, info quic.PacketInfo) bool
 	Transport                        **quic.Transport
+
+	// StatelessResetKey, if not nil, is the key of the stateless resets instead
+	// of a random one. A key that is the same after a restart lets the restarted
+	// server reset the connections of the server before it.
+	StatelessResetKey *quic.StatelessResetKey
 }
 
 type ServerConfig interface {
@@ -395,7 +400,9 @@ func newServerTransport(conn net.PacketConn, options ListenOptions) (*quic.Trans
 		PacketInterceptor:                options.PacketInterceptor,
 	}
 	transport.SetSingleUse(true)
-	if options.StatelessReset {
+	if options.StatelessReset && options.StatelessResetKey != nil {
+		transport.StatelessResetKey = options.StatelessResetKey
+	} else if options.StatelessReset {
 		transport.StatelessResetKey = new(quic.StatelessResetKey)
 		_, err := rand.Read(transport.StatelessResetKey[:])
 		if err != nil {
