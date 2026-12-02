@@ -27,4 +27,4 @@ require (
 	golang.org/x/text v0.44.0 // indirect
 )
 
-replace github.com/sagernet/quic-go => github.com/pasadizo-net/quic-go v0.0.0-20261202194112-3d94a63bd00b
+replace github.com/sagernet/quic-go => github.com/pasadizo-net/quic-go v0.0.0-20261202195202-a8668905c46d
