@@ -3,7 +3,6 @@ package hysteria2
 import (
 	"context"
 	"errors"
-	"net"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -103,16 +102,7 @@ func (c *Client) openPath(ctx context.Context, quicConn *quic.Conn, path Multipa
 	if err != nil {
 		return nil, err
 	}
-	return quicConn.OpenPathConn(ctx, c.obfuscate(udpConn), &quic.PathOptions{Backup: path.Backup, CongestionControl: cc})
-}
-
-// obfuscate wraps a socket of the client in the configured obfuscation.
-func (c *Client) obfuscate(udpConn net.Conn) net.Conn {
-	if c.geckoPassword != "" {
-		return NewGeckoClientConn(udpConn, []byte(c.geckoPassword), c.geckoMinPacketSize, c.geckoMaxPacketSize)
-	}
-	if c.salamanderPassword != "" {
-		return NewSalamanderClientConn(udpConn, []byte(c.salamanderPassword))
-	}
-	return udpConn
+	// The server decodes every datagram of its socket with the obfuscation codec, so
+	// each path gets a codec of its own, as the first path does in offerNew.
+	return quicConn.OpenPathConn(ctx, udpConn, &quic.PathOptions{Backup: path.Backup, CongestionControl: cc, PacketCodec: c.packetCodec()})
 }
