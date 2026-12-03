@@ -631,6 +631,7 @@ func (c *Client) authenticateAndWrap(ctx context.Context, rawConn io.Closer, cre
 	conn := &clientQUICConnection{
 		quicConn:    quicConn,
 		rawConn:     rawConn,
+		brutal:      brutal,
 		connDone:    make(chan struct{}),
 		udpDisabled: !authResponse.UDPEnabled,
 		udpConnMap:  make(map[uint32]*udpPacketConn),
@@ -749,6 +750,8 @@ type clientOffer struct {
 }
 
 type clientQUICConnection struct {
+	// brutal says that the client sends with Brutal, and not with BBR.
+	brutal       bool
 	quicConn     *quic.Conn
 	rawConn      io.Closer
 	connDone     chan struct{}
