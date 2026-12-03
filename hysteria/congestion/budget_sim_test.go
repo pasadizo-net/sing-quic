@@ -46,6 +46,8 @@ type budgetSim struct {
 	loss     float64
 	duration time.Duration
 	seed     int64
+	// observe is called at the start of every bucket, if it is set.
+	observe func(elapsed time.Duration)
 }
 
 type budgetSimPacket struct {
@@ -153,6 +155,9 @@ func runBudgetSim(sim budgetSim) *budgetSimResult {
 	for elapsed := time.Duration(0); elapsed < sim.duration; elapsed += simTick {
 		now := start.Add(elapsed)
 		bucket := int(elapsed / budgetSimBucket)
+		if sim.observe != nil && elapsed%budgetSimBucket == 0 {
+			sim.observe(elapsed)
+		}
 		for i, lane := range lanes {
 			if lane.gone {
 				continue
@@ -493,4 +498,57 @@ func TestBudgetSimPolicingAware(t *testing.T) {
 		}
 		requireUnderBudget(t, result, budgetSimRate, duration)
 	})
+}
+
+// The statistics of the budget while lanes work, stop, are closed and vanish:
+// Sent never falls and ends at what the lanes sent, the shares stay under the
+// rate, and the demand is above the rate while busy lanes are held.
+func TestBudgetSimStats(t *testing.T) {
+	t.Parallel()
+	const (
+		duration = 15 * time.Second
+		stopAt   = 5 * time.Second
+	)
+	lanes := busyLanes(4, budgetSimRate)
+	lanes[1].closeAt = stopAt
+	lanes[2].vanishAt = stopAt
+	lanes[3].to, lanes[3].keepAlive = stopAt, time.Second
+	name := testBudgetName(t)
+	var last SharedBudgetStats
+	result := runBudgetSim(budgetSim{
+		name: name, budget: budgetSimRate, lanes: lanes, rtt: simRTT, duration: duration,
+		observe: func(elapsed time.Duration) {
+			stats, _ := LookupSharedBudget(name)
+			if stats.Sent < last.Sent {
+				t.Errorf("at %v: Sent fell from %d to %d", elapsed, last.Sent, stats.Sent)
+			}
+			if stats.Allocated > stats.Rate {
+				t.Errorf("at %v: the shares are %d B/s, above the rate of %d", elapsed, stats.Allocated, stats.Rate)
+			}
+			switch elapsed {
+			case stopAt - time.Second:
+				if stats.Senders != 4 || float64(stats.Demand) < 3.9*budgetSimRate {
+					t.Errorf("four busy lanes: %+v, want 4 senders and a demand of about 4 budgets", stats)
+				}
+			case duration - time.Second:
+				// The closed lane left at once, the vanished one after budgetStale.
+				if stats.Senders != 2 || float64(stats.Demand) < budgetSimRate {
+					t.Errorf("one busy lane and one idle lane: %+v, want 2 senders and a demand above the rate", stats)
+				}
+			}
+			last = stats
+		},
+	})
+	var sent float64
+	for lane := range lanes {
+		sent += budgetSimSum(result.sent[lane], 0, duration)
+	}
+	stats, _ := LookupSharedBudget(name)
+	t.Logf("the lanes sent %.0f bytes, the budget counted %d; at the end %+v", sent, stats.Sent, stats)
+	if float64(stats.Sent) != sent {
+		t.Errorf("the budget counted %d bytes, the lanes sent %.0f", stats.Sent, sent)
+	}
+	if stats.Senders != 0 || stats.Rate != 0 || stats.Allocated != 0 || stats.Demand != 0 {
+		t.Errorf("after every lane was closed the budget is %+v", stats)
+	}
 }
