@@ -57,6 +57,13 @@ type simPath struct {
 	// appRate limits what the application has to send, in bytes per second. Zero
 	// is an application that always has data.
 	appRate float64
+	// appPattern, if set, gives the rate of the application at a time in place of
+	// appRate. Zero is an application that has nothing to send then, and a
+	// negative value one that always has data.
+	appPattern func(elapsed time.Duration) float64
+	// startRate, if set, is the rate the controller starts with, in bytes per
+	// second: the state after earlier verdicts.
+	startRate float64
 }
 
 type simPacket struct {
@@ -101,6 +108,9 @@ func runSim(path simPath, target float64, policingAware bool, duration time.Dura
 	rttStats := &simRTTStats{smoothed: path.rtt}
 	sender := NewBrutalSenderWithPolicing(uint64(target), simPacketSize, policingAware, false, nil)
 	sender.SetRTTStatsProvider(rttStats)
+	if path.startRate > 0 && sender.policing != nil {
+		sender.policing.rate = path.startRate
+	}
 
 	const start = monotime.Time(time.Hour)
 	result := &simResult{seconds: make([]simSecond, int(duration/time.Second))}
@@ -178,9 +188,16 @@ func runSim(path simPath, target float64, policingAware bool, duration time.Dura
 			sender.OnCongestionEventEx(priorInFlight, now, acked, lost)
 		}
 
-		appBudget = min(appBudget+path.appRate*simTick.Seconds(), path.appRate*0.01)
+		appRate := path.appRate
+		if path.appPattern != nil {
+			appRate = path.appPattern(elapsed)
+		}
+		appBudget = min(appBudget+appRate*simTick.Seconds(), appRate*0.01)
 		for sender.CanSend(bytesInFlight) && sender.HasPacingBudget(now) {
-			if path.appRate > 0 {
+			if path.appPattern != nil && appRate == 0 {
+				break
+			}
+			if appRate > 0 {
 				if appBudget < float64(simPacketSize) {
 					break
 				}
@@ -452,4 +469,155 @@ func TestPolicingAwareAppLimitedKeepsRate(t *testing.T) {
 	if steady := result.seconds[59].rate; steady != simTarget {
 		t.Errorf("the steady rate ended at %.1f Mbit/s, not at the target", simMbits(steady))
 	}
+}
+
+// simBurstyApp is the traffic of one host on a connection that is up for hours:
+// idle most of the time, with bursts of some hundred milliseconds to some seconds
+// at rates from 0.2 to 40 Mbit/s. From fullFrom on it always has data (an upload).
+func simBurstyApp(seed int64, fullFrom time.Duration) func(time.Duration) float64 {
+	const slot = 100 * time.Millisecond
+	random := rand.New(rand.NewSource(seed))
+	rates := make([]float64, int(fullFrom/slot))
+	for i := 0; i < len(rates); {
+		idle := 5 + random.Intn(100)
+		i += idle
+		burst := 2 + random.Intn(30)
+		rate := (0.2 + 39.8*random.Float64()*random.Float64()) * simMbit
+		for j := 0; j < burst && i < len(rates); j++ {
+			rates[i] = rate
+			i++
+		}
+	}
+	return func(elapsed time.Duration) float64 {
+		if elapsed >= fullFrom {
+			return -1
+		}
+		return rates[int(elapsed/slot)]
+	}
+}
+
+// simLossEpisodes is a path without a limit under the target, with short
+// episodes of random loss: 2 to 9 seconds of 2 to 10 % every 20 seconds.
+func simLossEpisodes(seed int64, duration time.Duration) []simStep {
+	random := rand.New(rand.NewSource(seed))
+	var steps []simStep
+	for from := time.Duration(0); from < duration; from += 20 * time.Second {
+		length := time.Duration(2000+random.Intn(7000)) * time.Millisecond
+		steps = append(steps,
+			simStep{from: from, loss: 0.0004},
+			simStep{from: from + 10*time.Second, loss: 0.02 + 0.08*random.Float64()},
+			simStep{from: from + 10*time.Second + length, loss: 0.0004})
+	}
+	return steps
+}
+
+// A connection that carries bursty traffic for a long time, on a path that
+// sometimes loses packets and has no limit, must still have its rate when an
+// upload starts. On 2026-12-03 a connection of five hours had 43 kB/s of 100 Mbit/s.
+func TestPolicingAwareBurstyAppKeepsRate(t *testing.T) {
+	forEachSeed(t, func(t *testing.T, seed int64) {
+		const quiet, upload = 20 * time.Minute, 30 * time.Second
+		path := simPath{rtt: simRTT, burst: simBurst, steps: simLossEpisodes(seed, quiet), appPattern: simBurstyApp(seed, quiet)}
+		result := runSim(path, simTarget, true, quiet+upload, seed)
+		before := int(quiet / time.Second)
+		lowest := simTarget
+		for _, second := range result.seconds[:before] {
+			lowest = min(lowest, second.rate)
+		}
+		sendRate, _, _ := result.rates(before+10, before+30)
+		t.Logf("after 20 minutes of bursts: the rate was %.2f Mbit/s at its lowest and %.2f at the end, the upload sent %.1f Mbit/s",
+			simMbits(lowest), simMbits(result.seconds[before-1].rate), simMbits(sendRate))
+		if sendRate < 0.9*simTarget {
+			t.Errorf("the upload sent %.1f Mbit/s, under 90 %% of the target", simMbits(sendRate))
+		}
+		requireNeverAboveTarget(t, result)
+	})
+}
+
+// The same with many more hours of traffic than one seed gives: no verdict in
+// 40 runs of 20 minutes may lower the rate under half of the target.
+func TestPolicingAwareBurstyAppManySeeds(t *testing.T) {
+	t.Parallel()
+	const quiet = 20 * time.Minute
+	lowered := 0
+	for seed := int64(100); seed < 140; seed++ {
+		path := simPath{rtt: simRTT, burst: simBurst, steps: simLossEpisodes(seed, quiet), appPattern: simBurstyApp(seed, quiet)}
+		result := runSim(path, simTarget, true, quiet, seed)
+		lowest := simTarget
+		for _, second := range result.seconds {
+			lowest = min(lowest, second.rate)
+		}
+		if lowest < simTarget {
+			lowered++
+			t.Logf("seed %d: the rate went to %.1f Mbit/s", seed, simMbits(lowest))
+		}
+		if lowest < 0.5*simTarget {
+			t.Errorf("seed %d: the rate went to %.1f Mbit/s, under half of the target", seed, simMbits(lowest))
+		}
+	}
+	t.Logf("%d of 40 runs lowered the rate", lowered)
+}
+
+// A rate that is very low, whatever brought it there, must come back when the
+// path carries more. At 30 kB/s a period of one second holds 25 packets, fewer
+// than a period needs to count, so the period must grow with a low rate.
+func TestPolicingAwareLowRateComesBack(t *testing.T) {
+	forEachSeed(t, func(t *testing.T, seed int64) {
+		path := simPath{rtt: simRTT, burst: simBurst, startRate: 30000, steps: []simStep{{loss: 0.0004}}}
+		result := runSim(path, simTarget, true, 120*time.Second, seed)
+		reached := -1
+		for i, second := range result.seconds {
+			if second.rate >= simTarget {
+				reached = i
+				break
+			}
+		}
+		t.Logf("from 30 kB/s: the rate was %.2f Mbit/s after 30 s and reached the target after %d s", simMbits(result.seconds[29].rate), reached)
+		if reached < 0 {
+			t.Errorf("the rate ended at %.2f Mbit/s, not at the target", simMbits(result.seconds[119].rate))
+		}
+	})
+}
+
+// An application that sends 60 Mbit/s through a policer at 50 never fills the
+// target, and still loses a sixth of its packets for as long as it sends. The
+// rate must come down to the limit.
+func TestPolicingAwareAppLimitedAboveLimit(t *testing.T) {
+	forEachSeed(t, func(t *testing.T, seed int64) {
+		const limit = 50 * simMbit
+		path := simPath{rtt: simRTT, burst: simBurst, appRate: 60 * simMbit, steps: []simStep{{limit: limit, loss: 0.002}}}
+		result := runSim(path, simTarget, true, 60*time.Second, seed)
+		sendRate, goodput, loss := result.rates(30, 60)
+		t.Logf("application at 60 Mbit/s, policer at 50: send %.1f Mbit/s, goodput %.1f, loss %.2f%%", simMbits(sendRate), simMbits(goodput), 100*loss)
+		if loss > 0.03 {
+			t.Errorf("loss %.2f%% after 30 s, the rate did not come down to the limit", 100*loss)
+		}
+		if goodput < 0.9*limit {
+			t.Errorf("goodput %.1f Mbit/s, under 90 %% of the limit", simMbits(goodput))
+		}
+	})
+}
+
+// An upload through episodes of random loss, on a path without a limit. An
+// episode that ends while a test runs looks like a limit, so the rate may go
+// down by the loss of the episode, and the probes must bring it back.
+func TestPolicingAwareLossEpisodesUnderUpload(t *testing.T) {
+	forEachSeed(t, func(t *testing.T, seed int64) {
+		const duration = 5 * time.Minute
+		path := simPath{rtt: simRTT, burst: simBurst, steps: simLossEpisodes(seed, duration)}
+		result := runSim(path, simTarget, true, duration, seed)
+		lowest := simTarget
+		for _, second := range result.seconds {
+			lowest = min(lowest, second.rate)
+		}
+		sendRate, _, loss := result.rates(0, int(duration/time.Second))
+		t.Logf("upload through loss episodes: send %.1f Mbit/s, loss %.2f%%, the rate was %.1f Mbit/s at its lowest", simMbits(sendRate), 100*loss, simMbits(lowest))
+		if sendRate < 0.95*simTarget {
+			t.Errorf("send rate %.1f Mbit/s is under 95 %% of the target", simMbits(sendRate))
+		}
+		if lowest < 0.85*simTarget {
+			t.Errorf("the rate went to %.1f Mbit/s, further than the loss of an episode", simMbits(lowest))
+		}
+		requireNeverAboveTarget(t, result)
+	})
 }
