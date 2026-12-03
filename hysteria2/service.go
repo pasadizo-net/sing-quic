@@ -55,6 +55,10 @@ type ServiceOptions struct {
 	// CarefulResume, if not nil, makes BBR use Careful Resume (RFC 9959) with
 	// the congestion control parameters saved there for the peer's address.
 	CarefulResume *congestion_meta2.CarefulResumeStore
+
+	// BrutalPolicingAware makes Brutal lower its rate when the path cannot carry
+	// it, and never send above the negotiated rate. Random loss does not lower the rate.
+	BrutalPolicingAware bool
 }
 
 type ServerHandler interface {
@@ -66,6 +70,7 @@ type Service[U comparable] struct {
 	ctx                   context.Context
 	logger                logger.Logger
 	brutalDebug           bool
+	brutalPolicing        bool
 	sendBPS               uint64
 	receiveBPS            uint64
 	ignoreClientBandwidth bool
@@ -138,6 +143,7 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		ctx:                   options.Context,
 		logger:                options.Logger,
 		brutalDebug:           options.BrutalDebug,
+		brutalPolicing:        options.BrutalPolicingAware,
 		sendBPS:               options.SendBPS,
 		receiveBPS:            options.ReceiveBPS,
 		ignoreClientBandwidth: options.IgnoreClientBandwidth,
@@ -287,7 +293,7 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if s.sendBPS > 0 && rx > s.sendBPS {
 				rx = s.sendBPS
 			}
-			s.quicConn.SetCongestionControl(hyCC.NewBrutalSender(rx, s.quicConn.InitialPacketSize(), s.brutalDebug, s.logger))
+			s.quicConn.SetCongestionControl(hyCC.NewBrutalSenderWithPolicing(rx, s.quicConn.InitialPacketSize(), s.brutalPolicing, s.brutalDebug, s.logger))
 			// The client's rx is for the whole connection, and Brutal on each path
 			// would send it on every path, so the paths a client adds use BBR.
 			s.quicConn.SetPathCongestionControl(func() congestion.CongestionControl {
