@@ -36,6 +36,10 @@ type budgetLane struct {
 	closeAt, vanishAt time.Duration
 	policingAware     bool
 	limit             float64 // the rate of a policer on the path of this lane
+	// load is the rate of the data of a busy lane, in bytes per second. A lane
+	// without load sends all it may.
+	load   float64
+	weight uint32 // of the sender in the budget
 }
 
 type budgetSim struct {
@@ -64,6 +68,7 @@ type budgetSimLane struct {
 	nextNumber    congestion.PacketNumber
 	nextKeepAlive time.Duration
 	tokens        float64
+	backlog       float64 // the bytes of a lane with load that wait to be sent
 	gone          bool
 }
 
@@ -135,6 +140,7 @@ func runBudgetSim(sim budgetSim) *budgetSimResult {
 			PolicingAware: spec.policingAware,
 			Budget:        sim.name,
 			BudgetBPS:     uint64(sim.budget),
+			BudgetWeight:  spec.weight,
 		})
 		lane.sender.SetRTTStatsProvider(&simRTTStats{smoothed: sim.rtt})
 		lane.tokens = spec.limit * simBurst.Seconds()
@@ -196,12 +202,17 @@ func runBudgetSim(sim budgetSim) *budgetSimResult {
 			busy := !lane.idle && elapsed >= lane.from && (lane.to == 0 || elapsed < lane.to)
 			if busy {
 				packets = -1
+				if lane.load > 0 {
+					lane.backlog = min(max(lane.backlog, 0)+lane.load*simTick.Seconds(), lane.load*budgetInterval.Seconds())
+					packets = int(lane.backlog / float64(simPacketSize))
+				}
 			} else if lane.keepAlive > 0 && elapsed >= lane.nextKeepAlive {
 				lane.nextKeepAlive += lane.keepAlive
 				packets = max(1, lane.keepAlivePackets)
 			}
 			for packets != 0 && lane.sender.CanSend(lane.bytesInFlight) && lane.sender.HasPacingBudget(now) {
 				packets--
+				lane.backlog -= float64(simPacketSize)
 				packet := budgetSimPacket{number: lane.nextNumber, sent: now}
 				lane.nextNumber++
 				packet.lost = sim.loss > 0 && random.Float64() < sim.loss

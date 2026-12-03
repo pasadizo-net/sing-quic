@@ -78,6 +78,10 @@ type ClientOptions struct {
 	// See hysteria/congestion/budget.go.
 	BrutalBudget    string
 	BrutalBudgetBPS uint64
+	// BrutalBudgetWeight is the weight of each connection and each added path
+	// in the budget: senders that the budget holds have parts of it in
+	// proportion to their weights. Zero is one.
+	BrutalBudgetWeight uint32
 }
 
 type Client struct {
@@ -88,6 +92,7 @@ type Client struct {
 	brutalPolicing     bool
 	brutalBudget       string
 	brutalBudgetBPS    uint64
+	brutalBudgetWeight uint32
 	serverAddr         M.Socksaddr
 	serverPorts        []uint16
 	hopInterval        time.Duration
@@ -146,6 +151,9 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if (options.BrutalBudget == "") != (options.BrutalBudgetBPS == 0) {
 		return nil, E.New("a brutal budget needs a name and a rate")
 	}
+	if options.BrutalBudgetWeight > 0 && options.BrutalBudget == "" {
+		return nil, E.New("a brutal budget weight needs a brutal budget")
+	}
 	if options.RealmOptions != nil {
 		if len(options.ServerPorts) > 0 {
 			return nil, E.New("realm and port hopping are mutually exclusive")
@@ -192,6 +200,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		brutalPolicing:     options.BrutalPolicingAware,
 		brutalBudget:       options.BrutalBudget,
 		brutalBudgetBPS:    options.BrutalBudgetBPS,
+		brutalBudgetWeight: options.BrutalBudgetWeight,
 		serverAddr:         options.ServerAddress,
 		serverPorts:        serverPorts,
 		hopInterval:        options.HopInterval,
@@ -943,6 +952,7 @@ func (c *Client) brutalOptions() hyCC.BrutalOptions {
 		PolicingAware: c.brutalPolicing,
 		Budget:        c.brutalBudget,
 		BudgetBPS:     c.brutalBudgetBPS,
+		BudgetWeight:  c.brutalBudgetWeight,
 		Debug:         c.brutalDebug,
 		Logger:        c.logger,
 	}

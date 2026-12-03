@@ -42,6 +42,15 @@ import (
 // when every demand is met goes to all senders in equal parts, up to the rate
 // each asks for: a sender that starts on a budget nobody uses starts at once.
 //
+// A sender may have a weight (one if it names none), and the parts are then in
+// proportion to the weights: the split is weighted max-min fair. Senders that
+// all ask for more than the budget have weight/(sum of the weights) of it each,
+// and a sender that asks for less than its weighted part keeps what it asks for,
+// as above. A weight is a share, not a priority: a sender with a high weight
+// never takes the whole budget from a busy sender with a low weight. A strict
+// priority would let one class starve the others, and a weight of a hundred
+// beside senders of weight one comes close to it where that is what is wanted.
+//
 // The sum of the shares is never above the rate of the budget. Each sender
 // paces with a token bucket of its own, whose burst is ten packets or four
 // milliseconds of its share. So in any stretch of time the senders together send
@@ -167,6 +176,7 @@ type budgetMember struct {
 	budget *SharedBudget
 	// declared is the rate of the budget that the options of this sender named.
 	declared float64
+	weight   float64
 
 	want   atomic.Uint64 // the rate the sender asks for, bytes per second
 	sent   atomic.Uint64 // bytes sent since the last split
@@ -185,8 +195,9 @@ type budgetMember struct {
 
 // joinSharedBudget puts a new sender in the budget with the name. Senders that
 // name one budget with different rates get the highest rate of those that are in
-// the budget, and a warning.
-func joinSharedBudget(name string, budgetBPS uint64, want uint64, logger logger.Logger) *budgetMember {
+// the budget, and a warning. A weight of zero is one. Senders with different
+// weights in one budget are normal.
+func joinSharedBudget(name string, budgetBPS uint64, weight uint32, want uint64, logger logger.Logger) *budgetMember {
 	sharedBudgetAccess.Lock()
 	budget := sharedBudgets[name]
 	if budget == nil {
@@ -194,7 +205,7 @@ func joinSharedBudget(name string, budgetBPS uint64, want uint64, logger logger.
 		sharedBudgets[name] = budget
 	}
 	sharedBudgetAccess.Unlock()
-	member := &budgetMember{budget: budget, declared: float64(budgetBPS)}
+	member := &budgetMember{budget: budget, declared: float64(budgetBPS), weight: float64(max(weight, 1))}
 	member.want.Store(want)
 	now := monotime.Now()
 	member.seen.Store(int64(now))
@@ -374,26 +385,33 @@ func (b *SharedBudget) split(now monotime.Time) {
 		member.used = used
 	}
 	b.order = append(b.order[:0], b.members...)
-	// The demands, from the lowest up: each member gets its demand, or an equal
-	// part of what is left if that is less.
-	slices.SortFunc(b.order, func(x, y *budgetMember) int {
-		return cmp.Compare(x.demand, y.demand)
-	})
-	left := b.total
-	for i, member := range b.order {
-		member.next = min(member.demand, left/float64(len(b.order)-i))
-		left -= member.next
+	// The demands, from the lowest for the weight up: each member gets its
+	// demand, or its weighted part of what is left if that is less.
+	var weights float64
+	for _, member := range b.order {
+		weights += member.weight
 	}
-	// What is left when every demand is met, in equal parts up to the rate each
-	// member asks for.
+	slices.SortFunc(b.order, func(x, y *budgetMember) int {
+		return cmp.Compare(x.demand/x.weight, y.demand/y.weight)
+	})
+	left, unserved := b.total, weights
+	for _, member := range b.order {
+		member.next = min(member.demand, left*member.weight/unserved)
+		left -= member.next
+		unserved -= member.weight
+	}
+	// What is left when every demand is met, in weighted parts up to the rate
+	// each member asks for.
 	if left > 1 {
 		slices.SortFunc(b.order, func(x, y *budgetMember) int {
-			return cmp.Compare(x.asked-x.next, y.asked-y.next)
+			return cmp.Compare((x.asked-x.next)/x.weight, (y.asked-y.next)/y.weight)
 		})
-		for i, member := range b.order {
-			extra := max(0, min(member.asked-member.next, left/float64(len(b.order)-i)))
+		unserved = weights
+		for _, member := range b.order {
+			extra := max(0, min(member.asked-member.next, left*member.weight/unserved))
 			member.next += extra
 			left -= extra
+			unserved -= member.weight
 		}
 	}
 	for _, member := range b.order {

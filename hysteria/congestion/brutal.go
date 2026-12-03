@@ -47,8 +47,12 @@ type BrutalOptions struct {
 	// has no budget. See budget.go.
 	Budget    string
 	BudgetBPS uint64
-	Debug     bool
-	Logger    logger.Logger
+	// BudgetWeight is the weight of the sender in its budget: senders that are
+	// held by the budget have parts of it in proportion to their weights. Zero
+	// is one.
+	BudgetWeight uint32
+	Debug        bool
+	Logger       logger.Logger
 }
 
 type pktInfo struct {
@@ -82,7 +86,7 @@ func NewBrutalSenderWithOptions(bps uint64, initialMaxDatagramSize congestion.By
 		logger:          options.Logger,
 	}
 	if options.Budget != "" && options.BudgetBPS > 0 {
-		bs.budget = joinSharedBudget(options.Budget, options.BudgetBPS, bps, options.Logger)
+		bs.budget = joinSharedBudget(options.Budget, options.BudgetBPS, options.BudgetWeight, bps, options.Logger)
 	}
 	if options.PolicingAware {
 		var logf func(format string, a ...any)

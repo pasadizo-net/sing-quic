@@ -41,7 +41,12 @@ func newTestBudget(t *testing.T) *testBudget {
 
 // add puts a member in the budget that asks for the rate want.
 func (b *testBudget) add(want float64) *budgetMember {
-	member := joinSharedBudget(b.name, uint64(testBudgetRate), uint64(want), nil)
+	return b.addWeighted(want, 1)
+}
+
+// addWeighted puts a member with the weight in the budget that asks for the rate want.
+func (b *testBudget) addWeighted(want float64, weight uint32) *budgetMember {
+	member := joinSharedBudget(b.name, uint64(testBudgetRate), weight, uint64(want), nil)
 	b.t.Cleanup(member.leave)
 	b.members = append(b.members, member)
 	return member
@@ -322,17 +327,17 @@ func TestBudgetDifferentRates(t *testing.T) {
 	t.Parallel()
 	log := &warnLogger{Logger: logger.NOP()}
 	name := testBudgetName(t)
-	small := joinSharedBudget(name, 100, 100, log)
+	small := joinSharedBudget(name, 100, 1, 100, log)
 	defer small.leave()
 	if log.warnings != 0 {
 		t.Fatal("a warning for the first sender")
 	}
-	same := joinSharedBudget(name, 100, 100, log)
+	same := joinSharedBudget(name, 100, 1, 100, log)
 	defer same.leave()
 	if log.warnings != 0 {
 		t.Fatal("a warning for the same rate")
 	}
-	large := joinSharedBudget(name, 400, 400, log)
+	large := joinSharedBudget(name, 400, 1, 400, log)
 	if log.warnings != 1 {
 		t.Fatalf("%d warnings for another rate, want 1", log.warnings)
 	}
@@ -460,8 +465,8 @@ func TestSharedBudgets(t *testing.T) {
 	// One base name, so that the two names sort as a and b whatever its counter is.
 	base := testBudgetName(t)
 	first, second := base+"-a", base+"-b"
-	a := joinSharedBudget(first, 5000, 5000, nil)
-	b := joinSharedBudget(second, 8000, 8000, nil)
+	a := joinSharedBudget(first, 5000, 1, 5000, nil)
+	b := joinSharedBudget(second, 8000, 1, 8000, nil)
 	defer b.leave()
 	a.onPacketSent(monotime.Now(), 1200)
 	a.leave()

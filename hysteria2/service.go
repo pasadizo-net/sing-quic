@@ -73,6 +73,10 @@ type ServiceOptions struct {
 	// See hysteria/congestion/budget.go.
 	BrutalBudget    string
 	BrutalBudgetBPS uint64
+	// BrutalBudgetWeight is the weight of each connection in the budget:
+	// senders that the budget holds have parts of it in proportion to their
+	// weights. Zero is one.
+	BrutalBudgetWeight uint32
 }
 
 type ServerHandler interface {
@@ -87,6 +91,7 @@ type Service[U comparable] struct {
 	brutalPolicing        bool
 	brutalBudget          string
 	brutalBudgetBPS       uint64
+	brutalBudgetWeight    uint32
 	sendBPS               uint64
 	receiveBPS            uint64
 	ignoreClientBandwidth bool
@@ -135,6 +140,9 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 	if (options.BrutalBudget == "") != (options.BrutalBudgetBPS == 0) {
 		return nil, E.New("a brutal budget needs a name and a rate")
 	}
+	if options.BrutalBudgetWeight > 0 && options.BrutalBudget == "" {
+		return nil, E.New("a brutal budget weight needs a brutal budget")
+	}
 	if options.MasqueradeHandler == nil {
 		options.MasqueradeHandler = http.NotFoundHandler()
 	}
@@ -167,6 +175,7 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		brutalPolicing:        options.BrutalPolicingAware,
 		brutalBudget:          options.BrutalBudget,
 		brutalBudgetBPS:       options.BrutalBudgetBPS,
+		brutalBudgetWeight:    options.BrutalBudgetWeight,
 		sendBPS:               options.SendBPS,
 		receiveBPS:            options.ReceiveBPS,
 		ignoreClientBandwidth: options.IgnoreClientBandwidth,
@@ -329,6 +338,7 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				PolicingAware: s.brutalPolicing,
 				Budget:        s.brutalBudget,
 				BudgetBPS:     s.brutalBudgetBPS,
+				BudgetWeight:  s.brutalBudgetWeight,
 				Debug:         s.brutalDebug,
 				Logger:        s.logger,
 			})
