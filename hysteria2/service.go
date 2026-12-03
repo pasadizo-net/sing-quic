@@ -312,7 +312,11 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.quicConn.SetPathCongestionControl(func() congestion.CongestionControl {
 				return congestion_meta2.NewBbrSenderWithProfile(s.quicConn.InitialPacketSize(), s.bbrProfile)
 			})
-			rxAuto = true
+			// The server sends with BBR here. The client is told to do the same
+			// only when the server ignores its bandwidth, as Hysteria does: a
+			// client that gave no receive rate still sends with Brutal at its
+			// own send rate.
+			rxAuto = s.receiveBPS == 0 && s.ignoreClientBandwidth
 		}
 		protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
 			UDPEnabled: !s.udpDisabled,
