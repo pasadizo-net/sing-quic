@@ -104,8 +104,11 @@ type SharedBudgetStats struct {
 	Allocated uint64
 	// Demand is the sum of the demands of the last split, in bytes per second:
 	// what the senders would send without the budget, as the split estimates it
-	// from what each sent (see the top of this file). Above Rate, the budget
-	// holds the senders back.
+	// from what each sent (see the top of this file). It has headroom: a sender
+	// that is not held asks for budgetHeadroom times what it sent, and a held
+	// sender for up to budgetGrowth times its share. So a Demand a little above
+	// Rate does not show that the budget holds a sender back; one well above
+	// budgetHeadroom times Rate does.
 	Demand uint64
 	// Sent is the number of bytes the senders sent since the budget was made.
 	// It only grows: a sender that leaves keeps its bytes in it.

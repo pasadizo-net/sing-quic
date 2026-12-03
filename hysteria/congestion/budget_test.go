@@ -369,7 +369,8 @@ func TestBudgetLookup(t *testing.T) {
 }
 
 // The demand is what the senders would send without the budget: the rate of a
-// sender held by its share, and the floor for an idle one.
+// sender held by its share, the floor for an idle one, and what a sender that is
+// not held sent, with headroom.
 func TestBudgetStatsDemand(t *testing.T) {
 	t.Parallel()
 	budget := newTestBudget(t)
@@ -386,6 +387,21 @@ func TestBudgetStatsDemand(t *testing.T) {
 	requireShare(t, "one busy", demand(), testBudgetRate+testBudgetRate*budgetFloorShare, 0.001)
 	budget.members[0].leave()
 	requireShare(t, "the busy one left", demand(), testBudgetRate*budgetFloorShare, 0.001)
+	// Neither sends budgetBusy of its share, so neither is held, and the demand
+	// with its headroom is still above the rate.
+	budget = newTestBudget(t)
+	budget.add(testBudgetRate)
+	budget.add(testBudgetRate)
+	budget.run(10, 0.42*testBudgetRate, 0.42*testBudgetRate)
+	for i := range 2 {
+		if share := budget.share(i); 0.42*testBudgetRate >= budgetBusy*share {
+			t.Errorf("member %d sends 0.42 of the rate and is held by a share of %.2f Mbit/s", i, simMbits(share))
+		}
+	}
+	requireShare(t, "two under their shares", demand(), 2*(budgetHeadroom*0.42*testBudgetRate+testBudgetRate*budgetFloorShare), 0.001)
+	if demand() <= testBudgetRate {
+		t.Errorf("two senders under their shares: the demand %.2f Mbit/s is not above the rate", simMbits(demand()))
+	}
 }
 
 // Sent counts every byte of the senders, and does not fall when a sender leaves
@@ -441,30 +457,32 @@ func TestBudgetStatsSent(t *testing.T) {
 // left, with its Sent.
 func TestSharedBudgets(t *testing.T) {
 	t.Parallel()
-	first, second := testBudgetName(t)+"-a", testBudgetName(t)+"-b"
+	// One base name, so that the two names sort as a and b whatever its counter is.
+	base := testBudgetName(t)
+	first, second := base+"-a", base+"-b"
 	a := joinSharedBudget(first, 5000, 5000, nil)
 	b := joinSharedBudget(second, 8000, 8000, nil)
 	defer b.leave()
 	a.onPacketSent(monotime.Now(), 1200)
 	a.leave()
-	var found []SharedBudgetStats
+	found := make(map[string]SharedBudgetStats)
 	all := SharedBudgets()
 	for i, stats := range all {
 		if i > 0 && all[i-1].Name >= stats.Name {
 			t.Fatalf("the budgets are not sorted by name: %q before %q", all[i-1].Name, stats.Name)
 		}
 		if stats.Name == first || stats.Name == second {
-			found = append(found, stats)
+			found[stats.Name] = stats
 		}
 	}
 	if len(found) != 2 {
 		t.Fatalf("found %d of the two budgets", len(found))
 	}
-	if found[0] != (SharedBudgetStats{Name: first, Sent: 1200}) {
-		t.Errorf("the budget whose sender left is %+v", found[0])
+	if found[first] != (SharedBudgetStats{Name: first, Sent: 1200}) {
+		t.Errorf("the budget whose sender left is %+v", found[first])
 	}
-	if found[1].Rate != 8000 || found[1].Senders != 1 || found[1].Allocated != 8000 {
-		t.Errorf("the budget with a sender is %+v", found[1])
+	if stats := found[second]; stats.Rate != 8000 || stats.Senders != 1 || stats.Allocated != 8000 {
+		t.Errorf("the budget with a sender is %+v", stats)
 	}
 }
 
