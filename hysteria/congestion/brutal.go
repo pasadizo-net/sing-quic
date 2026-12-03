@@ -33,6 +33,22 @@ type BrutalSender struct {
 
 	// policing is the controller of the policing-aware mode, nil when the mode is off.
 	policing *policingController
+	// budget is the place of the sender in a shared budget, nil without one.
+	budget                   *budgetMember
+	lastBudgetPrintTimestamp int64
+}
+
+// BrutalOptions are the options of a Brutal sender besides its rate.
+type BrutalOptions struct {
+	// PolicingAware turns on the policing-aware mode. See brutal_policing.go.
+	PolicingAware bool
+	// Budget names the shared budget the sender takes its share of, and BudgetBPS
+	// is the rate of that budget in bytes per second. Without a name the sender
+	// has no budget. See budget.go.
+	Budget    string
+	BudgetBPS uint64
+	Debug     bool
+	Logger    logger.Logger
 }
 
 type pktInfo struct {
@@ -50,16 +66,27 @@ func NewBrutalSender(bps uint64, initialMaxDatagramSize congestion.ByteCount, de
 // probes for the configured rate again later. It never sends above bps then, and
 // does not compensate loss by sending more. See brutal_policing.go.
 func NewBrutalSenderWithPolicing(bps uint64, initialMaxDatagramSize congestion.ByteCount, policingAware bool, debug bool, logger logger.Logger) *BrutalSender {
+	return NewBrutalSenderWithOptions(bps, initialMaxDatagramSize, BrutalOptions{PolicingAware: policingAware, Debug: debug, Logger: logger})
+}
+
+// NewBrutalSenderWithOptions makes a Brutal sender. With options.Budget the
+// sender joins that shared budget and sends at the lower of its own rate and its
+// share. The owner of the sender must call Close when the connection or the path
+// of the sender closes, so that the share goes back to the budget at once.
+func NewBrutalSenderWithOptions(bps uint64, initialMaxDatagramSize congestion.ByteCount, options BrutalOptions) *BrutalSender {
 	bs := &BrutalSender{
 		bps:             congestion.ByteCount(bps),
 		maxDatagramSize: initialMaxDatagramSize,
 		ackRate:         1,
-		debug:           debug,
-		logger:          logger,
+		debug:           options.Debug,
+		logger:          options.Logger,
 	}
-	if policingAware {
+	if options.Budget != "" && options.BudgetBPS > 0 {
+		bs.budget = joinSharedBudget(options.Budget, options.BudgetBPS, bps, options.Logger)
+	}
+	if options.PolicingAware {
 		var logf func(format string, a ...any)
-		if debug {
+		if options.Debug {
 			logf = bs.debugPrint
 		}
 		bs.policing = newPolicingController(float64(bps), func() time.Duration {
@@ -70,12 +97,31 @@ func NewBrutalSenderWithPolicing(bps uint64, initialMaxDatagramSize congestion.B
 	return bs
 }
 
-// sendRate is the rate on the wire, in bytes per second.
+// sendRate is the rate on the wire, in bytes per second: the rate the sender
+// asks for, or its share of the budget if that is lower.
 func (b *BrutalSender) sendRate() congestion.ByteCount {
+	rate := b.wantRate()
+	if b.budget != nil {
+		return b.budget.limit(rate)
+	}
+	return rate
+}
+
+// wantRate is the rate the sender sends at without a budget: the configured rate
+// and the loss compensation on top of it, or the rate of the policing controller.
+func (b *BrutalSender) wantRate() congestion.ByteCount {
 	if b.policing != nil {
 		return congestion.ByteCount(b.policing.pacingRate())
 	}
 	return congestion.ByteCount(float64(b.bps) / b.ackRate)
+}
+
+// Close takes the sender out of its shared budget. A sender without a budget
+// needs no Close. The sender still works after it, at the lowest rate of the budget.
+func (b *BrutalSender) Close() {
+	if b.budget != nil {
+		b.budget.leave()
+	}
 }
 
 func (b *BrutalSender) SetRTTStatsProvider(rttStats congestion.RTTStatsProvider) {
@@ -87,6 +133,9 @@ func (b *BrutalSender) TimeUntilSend(bytesInFlight congestion.ByteCount) monotim
 }
 
 func (b *BrutalSender) HasPacingBudget(now monotime.Time) bool {
+	if b.budget != nil {
+		b.budget.tick(now)
+	}
 	return b.pacer.Budget(now) >= b.maxDatagramSize
 }
 
@@ -105,6 +154,9 @@ func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
 func (b *BrutalSender) OnPacketSent(sentTime monotime.Time, bytesInFlight congestion.ByteCount,
 	packetNumber congestion.PacketNumber, bytes congestion.ByteCount, isRetransmittable bool,
 ) {
+	if b.budget != nil {
+		b.budget.onPacketSent(sentTime, bytes)
+	}
 	b.pacer.SentPacket(sentTime, bytes)
 	if b.policing != nil {
 		b.policing.onPacketSent(sentTime, packetNumber)
@@ -138,6 +190,15 @@ func (b *BrutalSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, e
 	b.updateAckRate(currentTimestamp)
 	if b.policing != nil {
 		b.policing.onCongestionEvent(eventTime, ackedPackets, lostPackets)
+	}
+	if b.budget != nil {
+		b.budget.tick(eventTime)
+		if b.debug && currentTimestamp-b.lastBudgetPrintTimestamp >= debugPrintInterval {
+			b.lastBudgetPrintTimestamp = currentTimestamp
+			stats := b.budget.budget.Stats()
+			b.debugPrint("Budget %s: share %d of %d B/s, wanted %d B/s, %d senders",
+				stats.Name, b.budget.share.Load(), stats.Rate, b.wantRate(), stats.Senders)
+		}
 	}
 }
 

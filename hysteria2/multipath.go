@@ -66,25 +66,8 @@ func (c *Client) keepPathOpen(conn *clientQUICConnection, path MultipathPath, ne
 	ctx := conn.quicConn.Context()
 	delay := multipathRetryDelay
 	for {
-		opened, err := c.openPath(ctx, conn.quicConn, path, newCC(path.SendBPS))
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			if errors.Is(err, quic.ErrMultipathNotNegotiated) {
-				c.logger.Warn("multipath: the server does not support multipath, path ", path.Name, " is not used")
-				return
-			}
-			c.logger.Debug("multipath: open path ", path.Name, ": ", err)
-		} else {
-			c.logger.Debug("multipath: opened path ", path.Name, " as path ", opened.ID())
-			delay = multipathRetryDelay
-			select {
-			case <-opened.Done():
-				c.logger.Debug("multipath: path ", path.Name, " closed: ", opened.Err())
-			case <-ctx.Done():
-				return
-			}
+		if !c.usePath(ctx, conn, path, newCC(path.SendBPS), &delay) {
+			return
 		}
 		select {
 		case <-time.After(delay):
@@ -92,6 +75,36 @@ func (c *Client) keepPathOpen(conn *clientQUICConnection, path MultipathPath, ne
 			return
 		}
 		delay = min(2*delay, multipathRetryDelayMax)
+	}
+}
+
+// usePath opens the path with the congestion controller and waits until the path
+// or the connection closes. It reports whether the path is to be opened again.
+func (c *Client) usePath(ctx context.Context, conn *clientQUICConnection, path MultipathPath, cc congestion.CongestionControl, delay *time.Duration) bool {
+	if closer, isCloser := cc.(interface{ Close() }); isCloser {
+		// A Brutal sender gives its share back to its budget.
+		defer closer.Close()
+	}
+	opened, err := c.openPath(ctx, conn.quicConn, path, cc)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false
+		}
+		if errors.Is(err, quic.ErrMultipathNotNegotiated) {
+			c.logger.Warn("multipath: the server does not support multipath, path ", path.Name, " is not used")
+			return false
+		}
+		c.logger.Debug("multipath: open path ", path.Name, ": ", err)
+		return true
+	}
+	c.logger.Debug("multipath: opened path ", path.Name, " as path ", opened.ID())
+	*delay = multipathRetryDelay
+	select {
+	case <-opened.Done():
+		c.logger.Debug("multipath: path ", path.Name, " closed: ", opened.Err())
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
