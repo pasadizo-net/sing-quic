@@ -87,6 +87,7 @@ type SharedBudget struct {
 	access    sync.Mutex
 	total     float64 // bytes per second
 	members   []*budgetMember
+	sent      uint64 // bytes the senders sent, without what the members hold since the last split
 	lastSplit monotime.Time
 	order     []*budgetMember // scratch of split
 }
@@ -101,6 +102,17 @@ type SharedBudgetStats struct {
 	Senders int
 	// Allocated is the sum of the shares, in bytes per second.
 	Allocated uint64
+	// Demand is the sum of the demands of the last split, in bytes per second:
+	// what the senders would send without the budget, as the split estimates it
+	// from what each sent (see the top of this file). It has headroom: a sender
+	// that is not held asks for budgetHeadroom times what it sent, and a held
+	// sender for up to budgetGrowth times its share. So a Demand a little above
+	// Rate does not show that the budget holds a sender back; one well above
+	// budgetHeadroom times Rate does.
+	Demand uint64
+	// Sent is the number of bytes the senders sent since the budget was made.
+	// It only grows: a sender that leaves keeps its bytes in it.
+	Sent uint64
 }
 
 // LookupSharedBudget returns the state of the budget with the name, and false if
@@ -115,13 +127,37 @@ func LookupSharedBudget(name string) (SharedBudgetStats, bool) {
 	return budget.Stats(), true
 }
 
+// SharedBudgets returns the state of every budget that a sender ever named, by
+// name. A budget stays after its last sender left, with no senders and a rate of
+// zero, and keeps its Sent.
+func SharedBudgets() []SharedBudgetStats {
+	sharedBudgetAccess.Lock()
+	budgets := make([]*SharedBudget, 0, len(sharedBudgets))
+	for _, budget := range sharedBudgets {
+		budgets = append(budgets, budget)
+	}
+	sharedBudgetAccess.Unlock()
+	stats := make([]SharedBudgetStats, 0, len(budgets))
+	for _, budget := range budgets {
+		stats = append(stats, budget.Stats())
+	}
+	slices.SortFunc(stats, func(x, y SharedBudgetStats) int {
+		return cmp.Compare(x.Name, y.Name)
+	})
+	return stats
+}
+
 func (b *SharedBudget) Stats() SharedBudgetStats {
 	b.access.Lock()
 	defer b.access.Unlock()
-	stats := SharedBudgetStats{Name: b.name, Rate: uint64(b.total), Senders: len(b.members)}
+	stats := SharedBudgetStats{Name: b.name, Rate: uint64(b.total), Senders: len(b.members), Sent: b.sent}
+	var demand float64
 	for _, member := range b.members {
 		stats.Allocated += member.share.Load()
+		stats.Sent += member.sent.Load()
+		demand += member.demand
 	}
+	stats.Demand = uint64(demand)
 	return stats
 }
 
@@ -214,10 +250,12 @@ func (m *budgetMember) leave() {
 	b.fit()
 }
 
+// drop takes the member out, under the lock of the budget. What it sent goes to
+// the budget.
 func (m *budgetMember) drop() {
 	m.joined.Store(false)
 	m.share.Store(0)
-	m.sent.Store(0)
+	m.budget.sent += m.sent.Swap(0)
 	m.used, m.demand = 0, 0
 }
 
@@ -323,7 +361,9 @@ func (b *SharedBudget) split(now monotime.Time) {
 	for _, member := range b.members {
 		member.asked = float64(member.want.Load())
 		allowed := min(member.asked, float64(member.share.Load()))
-		used := float64(member.sent.Swap(0)) / window
+		sent := member.sent.Swap(0)
+		b.sent += sent
+		used := float64(sent) / window
 		var demand float64
 		if used >= budgetBusy*allowed {
 			demand = max(budgetGrowth*allowed, b.total*budgetStartShare)

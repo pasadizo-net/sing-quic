@@ -368,6 +368,124 @@ func TestBudgetLookup(t *testing.T) {
 	}
 }
 
+// The demand is what the senders would send without the budget: the rate of a
+// sender held by its share, the floor for an idle one, and what a sender that is
+// not held sent, with headroom.
+func TestBudgetStatsDemand(t *testing.T) {
+	t.Parallel()
+	budget := newTestBudget(t)
+	budget.add(testBudgetRate)
+	budget.add(testBudgetRate)
+	demand := func() float64 {
+		stats, _ := LookupSharedBudget(budget.name)
+		return float64(stats.Demand)
+	}
+	requireShare(t, "before the first split", demand(), 0, 0)
+	budget.run(10, all, all)
+	requireShare(t, "two busy", demand(), 2*testBudgetRate, 0.001)
+	budget.run(10, all, 0)
+	requireShare(t, "one busy", demand(), testBudgetRate+testBudgetRate*budgetFloorShare, 0.001)
+	budget.members[0].leave()
+	requireShare(t, "the busy one left", demand(), testBudgetRate*budgetFloorShare, 0.001)
+	// Neither sends budgetBusy of its share, so neither is held, and the demand
+	// with its headroom is still above the rate.
+	budget = newTestBudget(t)
+	budget.add(testBudgetRate)
+	budget.add(testBudgetRate)
+	budget.run(10, 0.42*testBudgetRate, 0.42*testBudgetRate)
+	for i := range 2 {
+		if share := budget.share(i); 0.42*testBudgetRate >= budgetBusy*share {
+			t.Errorf("member %d sends 0.42 of the rate and is held by a share of %.2f Mbit/s", i, simMbits(share))
+		}
+	}
+	requireShare(t, "two under their shares", demand(), 2*(budgetHeadroom*0.42*testBudgetRate+testBudgetRate*budgetFloorShare), 0.001)
+	if demand() <= testBudgetRate {
+		t.Errorf("two senders under their shares: the demand %.2f Mbit/s is not above the rate", simMbits(demand()))
+	}
+}
+
+// Sent counts every byte of the senders, and does not fall when a sender leaves
+// or is taken out as stale.
+func TestBudgetStatsSent(t *testing.T) {
+	t.Parallel()
+	budget := newTestBudget(t)
+	for range 3 {
+		budget.add(testBudgetRate)
+	}
+	var last uint64
+	// requireSent checks that Sent grew by the bytes since the last check.
+	requireSent := func(step string, grown uint64) {
+		t.Helper()
+		stats, _ := LookupSharedBudget(budget.name)
+		if stats.Sent != last+grown {
+			t.Fatalf("%s: Sent is %d, want %d", step, stats.Sent, last+grown)
+		}
+		last = stats.Sent
+	}
+	send := func(i int, bytes congestion.ByteCount) {
+		budget.members[i].onPacketSent(budget.now, bytes)
+	}
+	send(0, 1000)
+	send(1, 2000)
+	requireSent("before a split", 3000)
+	budget.run(10, all, all, all)
+	// The members sent their shares, which are rounded to whole bytes per second.
+	stats, _ := LookupSharedBudget(budget.name)
+	requireShare(t, "busy", float64(stats.Sent-last), 10*testBudgetRate*budgetInterval.Seconds(), 0.001)
+	last = stats.Sent
+	send(1, 500)
+	budget.members[1].leave()
+	requireSent("a sender left", 500)
+	send(1, 700)
+	requireSent("a closed sender sent", 0)
+	send(2, 300)
+	budget.run(int(budgetStale/budgetInterval)+2, all, -1, -1)
+	if stats, _ := LookupSharedBudget(budget.name); stats.Senders != 1 {
+		t.Fatalf("%d senders after budgetStale, want 1", stats.Senders)
+	}
+	stats, _ = LookupSharedBudget(budget.name)
+	if stats.Sent < last+300 {
+		t.Fatalf("Sent is %d after a sender was taken out as stale, want at least %d", stats.Sent, last+300)
+	}
+	last = stats.Sent
+	// The stale sender is back with its next packet, and its bytes count.
+	send(2, 400)
+	requireSent("the stale sender is back", 400)
+}
+
+// SharedBudgets lists every budget by name, and keeps a budget whose senders all
+// left, with its Sent.
+func TestSharedBudgets(t *testing.T) {
+	t.Parallel()
+	// One base name, so that the two names sort as a and b whatever its counter is.
+	base := testBudgetName(t)
+	first, second := base+"-a", base+"-b"
+	a := joinSharedBudget(first, 5000, 5000, nil)
+	b := joinSharedBudget(second, 8000, 8000, nil)
+	defer b.leave()
+	a.onPacketSent(monotime.Now(), 1200)
+	a.leave()
+	found := make(map[string]SharedBudgetStats)
+	all := SharedBudgets()
+	for i, stats := range all {
+		if i > 0 && all[i-1].Name >= stats.Name {
+			t.Fatalf("the budgets are not sorted by name: %q before %q", all[i-1].Name, stats.Name)
+		}
+		if stats.Name == first || stats.Name == second {
+			found[stats.Name] = stats
+		}
+	}
+	if len(found) != 2 {
+		t.Fatalf("found %d of the two budgets", len(found))
+	}
+	if found[first] != (SharedBudgetStats{Name: first, Sent: 1200}) {
+		t.Errorf("the budget whose sender left is %+v", found[first])
+	}
+	if stats := found[second]; stats.Rate != 8000 || stats.Senders != 1 || stats.Allocated != 8000 {
+		t.Errorf("the budget with a sender is %+v", stats)
+	}
+}
+
 // Random loads, members that come and go: the shares are never above the budget.
 func TestBudgetSumNeverAboveTheBudget(t *testing.T) {
 	t.Parallel()
