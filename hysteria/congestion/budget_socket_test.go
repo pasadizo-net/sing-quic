@@ -171,14 +171,21 @@ func (l *recordLogger) record(level string, args []any) {
 
 // has tells if a message starts with the level and contains the text.
 func (l *recordLogger) has(level, text string) bool {
+	return l.count(level, text) > 0
+}
+
+// count gives the number of messages that start with the level and contain the
+// text.
+func (l *recordLogger) count(level, text string) int {
 	l.access.Lock()
 	defer l.access.Unlock()
+	var count int
 	for _, message := range l.messages {
 		if strings.HasPrefix(message, level+": ") && strings.Contains(message, text) {
-			return true
+			count++
 		}
 	}
-	return false
+	return count
 }
 
 // openTestSocket opens the socket for the budget, and closes it at the end of
@@ -506,13 +513,14 @@ func TestBudgetSocketGarbage(t *testing.T) {
 	var demands strings.Builder
 	writeBudgetHello(&demands)
 	writeBudgetMessage(&demands, budgetMessageDemands, make([]byte, 8+budgetDemandSize)) // a demand of no senders
-	for _, garbage := range []string{
+	garbage := []string{
 		"GET / HTTP/1.1\r\nHost: budget\r\n\r\n",
 		"H\x00\x09pzbudget\x09",
 		demands.String(),
 		"H\xff\xff", // a length and then nothing
 		"",          // nothing at all
-	} {
+	}
+	for _, garbage := range garbage {
 		conn, err := net.Dial("unix", path)
 		if err != nil {
 			t.Fatal(err)
@@ -520,19 +528,21 @@ func TestBudgetSocketGarbage(t *testing.T) {
 		defer conn.Close()
 		conn.Write([]byte(garbage))
 	}
-	waitFor(t, budgetLinkTimeout+5*budgetInterval, "the coordinator drops the garbage", func() bool { return coordinator.peers() == 1 })
-	if !coordinator.coordinates() || !peer.hasShare() {
+	waitFor(t, 2*budgetLinkTimeout, "the coordinator drops the garbage", func() bool {
+		return log.count("warn", "dropped a process") == len(garbage)
+	})
+	if coordinator.peers() != 1 || !coordinator.coordinates() || !peer.hasShare() {
 		t.Fatal("the coordinator or the peer changed")
 	}
-	time.Sleep(3 * budgetInterval)
-	for _, socket := range []*budgetSocket{coordinator, peer} {
-		if capacity := socket.link.budget.capacity(); capacity < 0.49*testSocketRate || capacity > 0.51*testSocketRate {
-			t.Errorf("a process has %.0f B/s, want the half of %.0f", capacity, testSocketRate)
+	// Each has a half once the grace of the new coordinator is over.
+	waitFor(t, budgetLinkGrace+5*budgetInterval, "a half for each process", func() bool {
+		for _, socket := range []*budgetSocket{coordinator, peer} {
+			if capacity := socket.link.budget.capacity(); capacity < 0.49*testSocketRate || capacity > 0.51*testSocketRate {
+				return false
+			}
 		}
-	}
-	if !log.has("warn", "dropped a process") {
-		t.Errorf("the log has no dropped process: %v", log.messages)
-	}
+		return true
+	})
 }
 
 // A socket file that a process left when it crashed is removed, and something
