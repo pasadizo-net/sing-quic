@@ -44,6 +44,16 @@ type ListenOptions struct {
 	// of a random one. A key that is the same after a restart lets the restarted
 	// server reset the connections of the server before it.
 	StatelessResetKey *quic.StatelessResetKey
+
+	// ConnectionIDGenerator, if not nil, makes the connection IDs of the server.
+	ConnectionIDGenerator quic.ConnectionIDGenerator
+
+	// VerifyStatelessResetConnectionID, if not nil, is asked for the destination
+	// connection ID of a packet before the server answers it with a stateless
+	// reset; see the field of this name in quic.Transport. A server with a
+	// PacketCodec that takes any datagram needs it together with a
+	// ConnectionIDGenerator, else it answers datagrams of random bytes.
+	VerifyStatelessResetConnectionID func(quic.ConnectionID) bool
 }
 
 type ServerConfig interface {
@@ -398,6 +408,8 @@ func newServerTransport(conn net.PacketConn, options ListenOptions) (*quic.Trans
 		DisableVersionNegotiationPackets: options.DisableVersionNegotiationPackets,
 		PacketCodec:                      options.PacketCodec,
 		PacketInterceptor:                options.PacketInterceptor,
+		ConnectionIDGenerator:            options.ConnectionIDGenerator,
+		VerifyStatelessResetConnectionID: options.VerifyStatelessResetConnectionID,
 	}
 	transport.SetSingleUse(true)
 	if options.StatelessReset && options.StatelessResetKey != nil {
