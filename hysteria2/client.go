@@ -69,6 +69,15 @@ type ClientOptions struct {
 	// BrutalPolicingAware makes Brutal lower its rate when the path cannot carry
 	// it, and never send above SendBPS. Random loss does not lower the rate.
 	BrutalPolicingAware bool
+
+	// BrutalBudget names a send rate that this client shares with every other
+	// client and service of the process that names it, and BrutalBudgetBPS is that
+	// rate in bytes per second. Each connection and each added path that sends
+	// with Brutal then sends at the lower of its own rate and its share, and all
+	// of them together send at most the budget. Both are set, or neither.
+	// See hysteria/congestion/budget.go.
+	BrutalBudget    string
+	BrutalBudgetBPS uint64
 }
 
 type Client struct {
@@ -77,6 +86,8 @@ type Client struct {
 	logger             logger.Logger
 	brutalDebug        bool
 	brutalPolicing     bool
+	brutalBudget       string
+	brutalBudgetBPS    uint64
 	serverAddr         M.Socksaddr
 	serverPorts        []uint16
 	hopInterval        time.Duration
@@ -132,6 +143,9 @@ func NewClient(options ClientOptions) (*Client, error) {
 			return nil, err
 		}
 	}
+	if (options.BrutalBudget == "") != (options.BrutalBudgetBPS == 0) {
+		return nil, E.New("a brutal budget needs a name and a rate")
+	}
 	if options.RealmOptions != nil {
 		if len(options.ServerPorts) > 0 {
 			return nil, E.New("realm and port hopping are mutually exclusive")
@@ -176,6 +190,8 @@ func NewClient(options ClientOptions) (*Client, error) {
 		logger:             options.Logger,
 		brutalDebug:        options.BrutalDebug,
 		brutalPolicing:     options.BrutalPolicingAware,
+		brutalBudget:       options.BrutalBudget,
+		brutalBudgetBPS:    options.BrutalBudgetBPS,
 		serverAddr:         options.ServerAddress,
 		serverPorts:        serverPorts,
 		hopInterval:        options.HopInterval,
@@ -619,7 +635,10 @@ func (c *Client) authenticateAndWrap(ctx context.Context, rawConn io.Closer, cre
 	}
 	brutal := !authResponse.RxAuto && actualTx > 0
 	if brutal {
-		quicConn.SetCongestionControl(hyCC.NewBrutalSenderWithPolicing(actualTx, quicConn.InitialPacketSize(), c.brutalPolicing, c.brutalDebug, c.logger))
+		sender := hyCC.NewBrutalSenderWithOptions(actualTx, quicConn.InitialPacketSize(), c.brutalOptions())
+		quicConn.SetCongestionControl(sender)
+		// The share of the sender goes back to its budget when the connection closes.
+		context.AfterFunc(quicConn.Context(), sender.Close)
 	} else {
 		quicConn.SetCongestionControl(congestion_meta2.NewBbrSenderWithOptions(quicConn.InitialPacketSize(), c.bbrOptions(quicConn.RemoteAddr())))
 	}
@@ -629,10 +648,12 @@ func (c *Client) authenticateAndWrap(ctx context.Context, rawConn io.Closer, cre
 	// rate on each path would send that rate several times over. Careful Resume
 	// applies to the first path only: the parameters saved for the server's address
 	// were measured on that path. The policer detection applies to every path:
-	// each can meet a policer of its own.
+	// each can meet a policer of its own. A Brutal sender of an added path is in
+	// the budget of the client as the one of the first path is, and keepPathOpen
+	// takes it out when the path closes.
 	newPathCC := func(sendBPS uint64) congestion.CongestionControl {
 		if brutal && sendBPS > 0 {
-			return hyCC.NewBrutalSenderWithPolicing(min(sendBPS, actualTx), quicConn.InitialPacketSize(), c.brutalPolicing, c.brutalDebug, c.logger)
+			return hyCC.NewBrutalSenderWithOptions(min(sendBPS, actualTx), quicConn.InitialPacketSize(), c.brutalOptions())
 		}
 		return congestion_meta2.NewBbrSenderWithOptions(quicConn.InitialPacketSize(), c.bbrOptions(nil))
 	}
@@ -917,6 +938,16 @@ func (c *clientConn) Close() error {
 // bbrOptions returns the options of the BBR sender of a path. firstPath is
 // the address of the server on the first path of a connection, and nil for a
 // path that was added.
+func (c *Client) brutalOptions() hyCC.BrutalOptions {
+	return hyCC.BrutalOptions{
+		PolicingAware: c.brutalPolicing,
+		Budget:        c.brutalBudget,
+		BudgetBPS:     c.brutalBudgetBPS,
+		Debug:         c.brutalDebug,
+		Logger:        c.logger,
+	}
+}
+
 func (c *Client) bbrOptions(firstPath net.Addr) congestion_meta2.SenderOptions {
 	options := congestion_meta2.SenderOptions{
 		Profile:          c.bbrProfile,

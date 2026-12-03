@@ -64,6 +64,15 @@ type ServiceOptions struct {
 	// BrutalPolicingAware makes Brutal lower its rate when the path cannot carry
 	// it, and never send above the negotiated rate. Random loss does not lower the rate.
 	BrutalPolicingAware bool
+
+	// BrutalBudget names a send rate that this service shares with every other
+	// service and client of the process that names it, and BrutalBudgetBPS is that
+	// rate in bytes per second. Each connection that sends with Brutal then sends
+	// at the lower of its negotiated rate and its share, and all of them together
+	// send at most the budget. Both are set, or neither.
+	// See hysteria/congestion/budget.go.
+	BrutalBudget    string
+	BrutalBudgetBPS uint64
 }
 
 type ServerHandler interface {
@@ -76,6 +85,8 @@ type Service[U comparable] struct {
 	logger                logger.Logger
 	brutalDebug           bool
 	brutalPolicing        bool
+	brutalBudget          string
+	brutalBudgetBPS       uint64
 	sendBPS               uint64
 	receiveBPS            uint64
 	ignoreClientBandwidth bool
@@ -120,6 +131,9 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 			return nil, err
 		}
 	}
+	if (options.BrutalBudget == "") != (options.BrutalBudgetBPS == 0) {
+		return nil, E.New("a brutal budget needs a name and a rate")
+	}
 	if options.MasqueradeHandler == nil {
 		options.MasqueradeHandler = http.NotFoundHandler()
 	}
@@ -150,6 +164,8 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		logger:                options.Logger,
 		brutalDebug:           options.BrutalDebug,
 		brutalPolicing:        options.BrutalPolicingAware,
+		brutalBudget:          options.BrutalBudget,
+		brutalBudgetBPS:       options.BrutalBudgetBPS,
 		sendBPS:               options.SendBPS,
 		receiveBPS:            options.ReceiveBPS,
 		ignoreClientBandwidth: options.IgnoreClientBandwidth,
@@ -300,7 +316,16 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if s.sendBPS > 0 && rx > s.sendBPS {
 				rx = s.sendBPS
 			}
-			s.quicConn.SetCongestionControl(hyCC.NewBrutalSenderWithPolicing(rx, s.quicConn.InitialPacketSize(), s.brutalPolicing, s.brutalDebug, s.logger))
+			sender := hyCC.NewBrutalSenderWithOptions(rx, s.quicConn.InitialPacketSize(), hyCC.BrutalOptions{
+				PolicingAware: s.brutalPolicing,
+				Budget:        s.brutalBudget,
+				BudgetBPS:     s.brutalBudgetBPS,
+				Debug:         s.brutalDebug,
+				Logger:        s.logger,
+			})
+			s.quicConn.SetCongestionControl(sender)
+			// The share of the sender goes back to its budget when the connection closes.
+			context.AfterFunc(s.quicConn.Context(), sender.Close)
 			// The client's rx is for the whole connection, and Brutal on each path
 			// would send it on every path, so the paths a client adds use BBR.
 			s.quicConn.SetPathCongestionControl(func() congestion.CongestionControl {
