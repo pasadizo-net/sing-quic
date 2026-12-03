@@ -35,7 +35,16 @@ import (
 // processes, as one budget in one process would, and sends each process the sum
 // of the shares of its senders. A process then splits its share between its own
 // senders, with the same demands, so each sender gets what it would get in one
-// budget, one interval later.
+// budget, one interval later. A smaller share lowers the shares of the senders
+// at once.
+//
+// Two things in the Brutal sender matter more here than in one process. A
+// share changes while the senders of the process wait for their pacers, so a
+// sender in a budget looks at its share again every budgetWake; without it a
+// sender that waits for a packet at a low rate seems idle to the next splits
+// when its share grows, and stays low. And a sender with no share yet, on a
+// short round trip, would have a window of zero bytes and never send again,
+// so its window is one packet at least.
 //
 // A process that loses its coordinator keeps its last share, and connects again
 // or becomes the coordinator itself at its next interval. When no coordinator
@@ -85,6 +94,11 @@ const (
 	// budgetUnlinked is the limit of a process that has no share: it sends at
 	// the rate of its own budget.
 	budgetUnlinked = math.MaxUint64
+
+	// A Brutal sender in a budget that waits for its pacer looks at its share
+	// again after this long at most (see BrutalSender.TimeUntilSend). The share of
+	// a process changes when the coordinator sends it, while its senders wait.
+	budgetWake = budgetInterval / 10
 )
 
 var budgetHelloMagic = []byte("pzbudget")
@@ -541,7 +555,8 @@ func (l *budgetLink) coordinate(now time.Time, own []budgetDemand) {
 }
 
 // lower makes the shares of the members smaller in the same proportion when
-// together they are above the capacity.
+// together they are above the capacity. A larger capacity reaches them at the
+// next split, which measures each member against the share it had.
 func (b *SharedBudget) lower(capacity float64) {
 	b.access.Lock()
 	defer b.access.Unlock()
