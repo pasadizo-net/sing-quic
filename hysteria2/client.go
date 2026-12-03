@@ -61,6 +61,11 @@ type ClientOptions struct {
 	// the congestion control parameters saved there for the peer's address.
 	CarefulResume *congestion_meta2.CarefulResumeStore
 
+	// BBRPolicerDetection makes BBR look for a token-bucket policer on each
+	// path, and hold its pacing rate at the rate of the policer while one is
+	// there. See congestion_meta2/policer.go.
+	BBRPolicerDetection bool
+
 	// BrutalPolicingAware makes Brutal lower its rate when the path cannot carry
 	// it, and never send above SendBPS. Random loss does not lower the rate.
 	BrutalPolicingAware bool
@@ -87,6 +92,7 @@ type Client struct {
 	quicConfig         *quic.Config
 	udpDisabled        bool
 	bbrProfile         congestion_meta2.Profile
+	bbrPolicer         bool
 	carefulResume      *congestion_meta2.CarefulResumeStore
 	realmOptions       *realm.Options
 	controlClient      *realm.ControlClient
@@ -185,6 +191,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		quicConfig:         quicConfig,
 		udpDisabled:        options.UDPDisabled,
 		bbrProfile:         bbrProfile,
+		bbrPolicer:         options.BBRPolicerDetection,
 		carefulResume:      options.CarefulResume,
 		realmOptions:       options.RealmOptions,
 		controlClient:      controlClient,
@@ -614,25 +621,20 @@ func (c *Client) authenticateAndWrap(ctx context.Context, rawConn io.Closer, cre
 	if brutal {
 		quicConn.SetCongestionControl(hyCC.NewBrutalSenderWithPolicing(actualTx, quicConn.InitialPacketSize(), c.brutalPolicing, c.brutalDebug, c.logger))
 	} else {
-		quicConn.SetCongestionControl(congestion_meta2.NewBbrSenderWithCarefulResume(
-			quicConn.InitialPacketSize(),
-			c.bbrProfile,
-			c.carefulResume,
-			quicConn.RemoteAddr(),
-			c.logger,
-		))
+		quicConn.SetCongestionControl(congestion_meta2.NewBbrSenderWithOptions(quicConn.InitialPacketSize(), c.bbrOptions(quicConn.RemoteAddr())))
 	}
 	// Every added path of a multipath connection gets a congestion controller of its
 	// own. Brutal never backs off, so an added path uses it only at the bandwidth of
 	// its own (MultipathPath.SendBPS) and BBR otherwise: Brutal at the connection's
 	// rate on each path would send that rate several times over. Careful Resume
 	// applies to the first path only: the parameters saved for the server's address
-	// were measured on that path.
+	// were measured on that path. The policer detection applies to every path:
+	// each can meet a policer of its own.
 	newPathCC := func(sendBPS uint64) congestion.CongestionControl {
 		if brutal && sendBPS > 0 {
 			return hyCC.NewBrutalSenderWithPolicing(min(sendBPS, actualTx), quicConn.InitialPacketSize(), c.brutalPolicing, c.brutalDebug, c.logger)
 		}
-		return congestion_meta2.NewBbrSenderWithProfile(quicConn.InitialPacketSize(), c.bbrProfile)
+		return congestion_meta2.NewBbrSenderWithOptions(quicConn.InitialPacketSize(), c.bbrOptions(nil))
 	}
 	conn := &clientQUICConnection{
 		quicConn:    quicConn,
@@ -910,4 +912,20 @@ func (c *clientConn) Close() error {
 	c.Stream.SetWriteDeadline(time.Now())
 	c.closeOnce.Do(func() { c.parent.releaseStream(c.keepSession) })
 	return err
+}
+
+// bbrOptions returns the options of the BBR sender of a path. firstPath is
+// the address of the server on the first path of a connection, and nil for a
+// path that was added.
+func (c *Client) bbrOptions(firstPath net.Addr) congestion_meta2.SenderOptions {
+	options := congestion_meta2.SenderOptions{
+		Profile:          c.bbrProfile,
+		PolicerDetection: c.bbrPolicer,
+		Logger:           c.logger,
+	}
+	if firstPath != nil {
+		options.CarefulResume = c.carefulResume
+		options.RemoteAddr = firstPath
+	}
+	return options
 }
