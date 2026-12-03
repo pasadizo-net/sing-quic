@@ -60,6 +60,10 @@ type ClientOptions struct {
 	// CarefulResume, if not nil, makes BBR use Careful Resume (RFC 9959) with
 	// the congestion control parameters saved there for the peer's address.
 	CarefulResume *congestion_meta2.CarefulResumeStore
+
+	// BrutalPolicingAware makes Brutal lower its rate when the path cannot carry
+	// it, and never send above SendBPS. Random loss does not lower the rate.
+	BrutalPolicingAware bool
 }
 
 type Client struct {
@@ -67,6 +71,7 @@ type Client struct {
 	dialer             N.Dialer
 	logger             logger.Logger
 	brutalDebug        bool
+	brutalPolicing     bool
 	serverAddr         M.Socksaddr
 	serverPorts        []uint16
 	hopInterval        time.Duration
@@ -164,6 +169,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		dialer:             options.Dialer,
 		logger:             options.Logger,
 		brutalDebug:        options.BrutalDebug,
+		brutalPolicing:     options.BrutalPolicingAware,
 		serverAddr:         options.ServerAddress,
 		serverPorts:        serverPorts,
 		hopInterval:        options.HopInterval,
@@ -606,7 +612,7 @@ func (c *Client) authenticateAndWrap(ctx context.Context, rawConn io.Closer, cre
 	}
 	brutal := !authResponse.RxAuto && actualTx > 0
 	if brutal {
-		quicConn.SetCongestionControl(hyCC.NewBrutalSender(actualTx, quicConn.InitialPacketSize(), c.brutalDebug, c.logger))
+		quicConn.SetCongestionControl(hyCC.NewBrutalSenderWithPolicing(actualTx, quicConn.InitialPacketSize(), c.brutalPolicing, c.brutalDebug, c.logger))
 	} else {
 		quicConn.SetCongestionControl(congestion_meta2.NewBbrSenderWithCarefulResume(
 			quicConn.InitialPacketSize(),
@@ -624,7 +630,7 @@ func (c *Client) authenticateAndWrap(ctx context.Context, rawConn io.Closer, cre
 	// were measured on that path.
 	newPathCC := func(sendBPS uint64) congestion.CongestionControl {
 		if brutal && sendBPS > 0 {
-			return hyCC.NewBrutalSender(min(sendBPS, actualTx), quicConn.InitialPacketSize(), c.brutalDebug, c.logger)
+			return hyCC.NewBrutalSenderWithPolicing(min(sendBPS, actualTx), quicConn.InitialPacketSize(), c.brutalPolicing, c.brutalDebug, c.logger)
 		}
 		return congestion_meta2.NewBbrSenderWithProfile(quicConn.InitialPacketSize(), c.bbrProfile)
 	}

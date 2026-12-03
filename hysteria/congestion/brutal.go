@@ -30,6 +30,9 @@ type BrutalSender struct {
 	debug                 bool
 	logger                logger.Logger
 	lastAckPrintTimestamp int64
+
+	// policing is the controller of the policing-aware mode, nil when the mode is off.
+	policing *policingController
 }
 
 type pktInfo struct {
@@ -39,6 +42,14 @@ type pktInfo struct {
 }
 
 func NewBrutalSender(bps uint64, initialMaxDatagramSize congestion.ByteCount, debug bool, logger logger.Logger) *BrutalSender {
+	return NewBrutalSenderWithPolicing(bps, initialMaxDatagramSize, false, debug, logger)
+}
+
+// NewBrutalSenderWithPolicing makes a Brutal sender that, if policingAware is set,
+// keeps its rate under random loss, lowers it when the path cannot carry it, and
+// probes for the configured rate again later. It never sends above bps then, and
+// does not compensate loss by sending more. See brutal_policing.go.
+func NewBrutalSenderWithPolicing(bps uint64, initialMaxDatagramSize congestion.ByteCount, policingAware bool, debug bool, logger logger.Logger) *BrutalSender {
 	bs := &BrutalSender{
 		bps:             congestion.ByteCount(bps),
 		maxDatagramSize: initialMaxDatagramSize,
@@ -46,10 +57,25 @@ func NewBrutalSender(bps uint64, initialMaxDatagramSize congestion.ByteCount, de
 		debug:           debug,
 		logger:          logger,
 	}
-	bs.pacer = newPacer(initialMaxDatagramSize, func() congestion.ByteCount {
-		return congestion.ByteCount(float64(bs.bps) / bs.ackRate)
-	})
+	if policingAware {
+		var logf func(format string, a ...any)
+		if debug {
+			logf = bs.debugPrint
+		}
+		bs.policing = newPolicingController(float64(bps), func() time.Duration {
+			return bs.rttStats.SmoothedRTT()
+		}, logf)
+	}
+	bs.pacer = newPacer(initialMaxDatagramSize, bs.sendRate)
 	return bs
+}
+
+// sendRate is the rate on the wire, in bytes per second.
+func (b *BrutalSender) sendRate() congestion.ByteCount {
+	if b.policing != nil {
+		return congestion.ByteCount(b.policing.pacingRate())
+	}
+	return congestion.ByteCount(float64(b.bps) / b.ackRate)
 }
 
 func (b *BrutalSender) SetRTTStatsProvider(rttStats congestion.RTTStatsProvider) {
@@ -73,13 +99,16 @@ func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
 	if rtt <= 0 {
 		return 10240
 	}
-	return congestion.ByteCount(float64(b.bps) * rtt.Seconds() * congestionWindowMultiplier / b.ackRate)
+	return congestion.ByteCount(float64(b.sendRate()) * rtt.Seconds() * congestionWindowMultiplier)
 }
 
 func (b *BrutalSender) OnPacketSent(sentTime monotime.Time, bytesInFlight congestion.ByteCount,
 	packetNumber congestion.PacketNumber, bytes congestion.ByteCount, isRetransmittable bool,
 ) {
 	b.pacer.SentPacket(sentTime, bytes)
+	if b.policing != nil {
+		b.policing.onPacketSent(sentTime, packetNumber)
+	}
 }
 
 func (b *BrutalSender) OnPacketAcked(number congestion.PacketNumber, ackedBytes congestion.ByteCount,
@@ -107,6 +136,9 @@ func (b *BrutalSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, e
 		b.pktInfoSlots[slot].LossCount = uint64(len(lostPackets))
 	}
 	b.updateAckRate(currentTimestamp)
+	if b.policing != nil {
+		b.policing.onCongestionEvent(eventTime, ackedPackets, lostPackets)
+	}
 }
 
 func (b *BrutalSender) OnAppLimited(bytesInFlight congestion.ByteCount) {
