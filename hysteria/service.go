@@ -56,6 +56,7 @@ type Service[U comparable] struct {
 	udpTimeout    time.Duration
 	handler       ServerHandler
 	quicListener  io.Closer
+	connections   qtls.ConnectionSet
 }
 
 func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
@@ -125,6 +126,13 @@ func (s *Service[U]) Close() error {
 	)
 }
 
+// ConnectionStats returns the statistics of each QUIC connection that the
+// service accepted and that is open, authenticated or not. The counters of a
+// connection start at zero and are gone when it closes.
+func (s *Service[U]) ConnectionStats() []quic.ConnectionStats {
+	return s.connections.Stats()
+}
+
 func (s *Service[U]) loopConnections(listener qtls.Listener) {
 	for {
 		connection, err := listener.Accept(s.ctx)
@@ -136,6 +144,7 @@ func (s *Service[U]) loopConnections(listener qtls.Listener) {
 			}
 			return
 		}
+		s.connections.Add(connection)
 		session := &serverSession[U]{
 			Service:    s,
 			ctx:        s.ctx,
