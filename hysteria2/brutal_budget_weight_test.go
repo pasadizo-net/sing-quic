@@ -15,6 +15,8 @@ import (
 // TestBrutalBudgetWeightTransfer uploads through two clients that share a budget
 // with the weights 3 and 1, over the loopback interface, and reads what each
 // connection sent from its QUIC statistics: they send 3/4 and 1/4 of the budget.
+// The clients start back to back, so the second one often starts at the floor of
+// the budget, with a round trip of loopback.
 func TestBrutalBudgetWeightTransfer(t *testing.T) {
 	t.Parallel()
 	if testing.Short() {

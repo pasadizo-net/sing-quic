@@ -380,6 +380,33 @@ func TestBudgetSimLaneStarts(t *testing.T) {
 	}
 }
 
+// A lane starts at the floor beside a busy lane, on a path with a round trip so
+// short that the floor gives a congestion window of less than one byte: the
+// loopback interface, or a LAN, with a small budget. The window of a sender is
+// never under two packets, so the lane still sends and its share grows.
+func TestBudgetSimLaneStartsOnShortPath(t *testing.T) {
+	t.Parallel()
+	const (
+		budgetRate = 8 * simMbit
+		duration   = 3 * time.Second
+		startAt    = time.Second
+	)
+	lanes := busyLanes(2, budgetRate)
+	lanes[1].from = startAt
+	result := runBudgetSim(budgetSim{name: testBudgetName(t), budget: budgetRate, lanes: lanes, rtt: 100 * time.Microsecond, duration: duration})
+	fair := budgetRate / 2.0
+	reached := result.reached(1, startAt, 0.9*fair)
+	after := result.rate(1, startAt+time.Second, duration)
+	t.Logf("a lane starts beside a busy lane on a 100 µs path: 90%% of its fair share after %v, %.2f Mbit/s later (fair %.2f)", reached, simMbits(after), simMbits(fair))
+	if reached < 0 || reached > 500*time.Millisecond {
+		t.Errorf("the lane had 90%% of its fair share after %v, not within 500 ms", reached)
+	}
+	if after < 0.9*fair || after > 1.1*fair {
+		t.Errorf("the lane sent %.2f Mbit/s later, more than 10%% from its fair share", simMbits(after))
+	}
+	requireUnderBudget(t, result, budgetRate, duration)
+}
+
 // A lane that stops beside a busy lane: the time until the other has the budget.
 // The lane stops sending, or its sender is closed, or it disappears without Close.
 func TestBudgetSimLaneStops(t *testing.T) {

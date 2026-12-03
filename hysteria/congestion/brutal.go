@@ -14,6 +14,10 @@ const (
 	minSampleCount             = 50
 	minAckRate                 = 0.8
 	congestionWindowMultiplier = 2
+	// The congestion window is never under this many packets. A low rate on a
+	// short path (the floor of a budget on a LAN) gives a window of less than one
+	// byte, and a sender with such a window never sends, so its rate never grows.
+	minCongestionWindowPackets = 2
 	debugPrintInterval         = 2
 )
 
@@ -152,7 +156,8 @@ func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
 	if rtt <= 0 {
 		return 10240
 	}
-	return congestion.ByteCount(float64(b.sendRate()) * rtt.Seconds() * congestionWindowMultiplier)
+	window := congestion.ByteCount(float64(b.sendRate()) * rtt.Seconds() * congestionWindowMultiplier)
+	return max(window, minCongestionWindowPackets*b.maxDatagramSize)
 }
 
 func (b *BrutalSender) OnPacketSent(sentTime monotime.Time, bytesInFlight congestion.ByteCount,
