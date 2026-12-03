@@ -544,7 +544,9 @@ func TestStatelessResetSilentToProbes(t *testing.T) {
 			if err == nil {
 				t.Fatalf("the server answered a probe with %d bytes", n)
 			}
-			if received := service.conn.received.Load(); received != probes {
+			// The kernel drops some datagrams when the socket buffer of the
+			// server is full, also on loopback, so not every probe arrives.
+			if received := service.conn.received.Load(); received < probes*9/10 {
 				t.Fatalf("%d of %d probes reached the server", received, probes)
 			}
 			if sent := service.conn.sent.Load(); sent != 0 {
