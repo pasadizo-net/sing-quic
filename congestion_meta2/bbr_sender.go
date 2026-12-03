@@ -319,6 +319,12 @@ type bbrSender struct {
 
 	// Careful Resume (RFC 9959), or nil when it is off.
 	carefulResume *carefulResume
+
+	// Policer detection, or nil when it is off.
+	policer *policerDetector
+
+	// The source of the random gain cycle offset. A test replaces it.
+	randInt31n func(n int32) int32
 }
 
 var _ congestion.CongestionControlEx = &bbrSender{}
@@ -348,13 +354,53 @@ func NewBbrSenderWithCarefulResume(
 ) *bbrSender {
 	b := NewBbrSenderWithProfile(initialMaxDatagramSize, profile)
 	if store != nil {
-		var log func(format string, a ...any)
-		if logger != nil {
-			log = func(format string, a ...any) { logger.Debug(fmt.Sprintf(format, a...)) }
-		}
-		b.carefulResume = newCarefulResume(store, CarefulResumeKey(remoteAddr), log)
+		b.carefulResume = newCarefulResume(store, CarefulResumeKey(remoteAddr), debugLog(logger))
 	}
 	return b
+}
+
+// SenderOptions are the options of NewBbrSenderWithOptions.
+type SenderOptions struct {
+	// Profile is the BBR profile. The zero value is ProfileStandard.
+	Profile Profile
+	// CarefulResume, if not nil, makes the sender use Careful Resume (RFC
+	// 9959) with the parameters saved there for RemoteAddr.
+	CarefulResume *CarefulResumeStore
+	RemoteAddr    net.Addr
+	// PolicerDetection makes the sender look for a token-bucket policer on
+	// the path and hold its pacing rate at the rate of the policer. See
+	// policer.go.
+	PolicerDetection bool
+	// Logger, if not nil, gets the phase changes of Careful Resume and the
+	// verdicts of the policer detection at the debug level.
+	Logger logger.Logger
+}
+
+// NewBbrSenderWithOptions returns a BBR sender with the parts that options
+// turns on. With the zero options it is NewBbrSenderWithProfile with
+// ProfileStandard.
+func NewBbrSenderWithOptions(
+	initialMaxDatagramSize congestion.ByteCount,
+	options SenderOptions,
+) *bbrSender {
+	profile := options.Profile
+	if !profile.isValid() {
+		profile = ProfileStandard
+	}
+	b := NewBbrSenderWithCarefulResume(initialMaxDatagramSize, profile, options.CarefulResume, options.RemoteAddr, options.Logger)
+	if options.PolicerDetection {
+		b.policer = newPolicerDetector(debugLog(options.Logger))
+	}
+	return b
+}
+
+// debugLog returns a function that writes to logger at the debug level, or
+// nil when logger is nil.
+func debugLog(logger logger.Logger) func(format string, a ...any) {
+	if logger == nil {
+		return nil
+	}
+	return func(format string, a ...any) { logger.Debug(fmt.Sprintf(format, a...)) }
 }
 
 func newBbrSender(
@@ -387,6 +433,7 @@ func newBbrSender(
 		cwndToCalculateMinPacingRate:                     initialCongestionWindow,
 		maxCongestionWindowWithNetworkParametersAdjusted: initialMaxCongestionWindow,
 		maxDatagramSize: initialMaxDatagramSize,
+		randInt31n:      rand.Int31n,
 	}
 	b.pacer = NewPacer(initialMaxDatagramSize, b.bandwidthForPacer)
 	b.applyProfile(profile)
@@ -479,6 +526,9 @@ func (b *bbrSender) OnPacketSent(
 
 	if b.carefulResume != nil {
 		b.carefulResume.onPacketSent(b, sentTime, bytesInFlight, packetNumber, bytes)
+	}
+	if b.policer != nil {
+		b.policer.onPacketSent(b, sentTime)
 	}
 }
 
@@ -651,6 +701,10 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	b.calculateCongestionWindow(bytesAcked, excessAcked)
 	b.calculateRecoveryWindow(bytesAcked, bytesLost)
 
+	if b.policer != nil {
+		b.policer.onCongestionEvent(b, eventTime, ackedPackets, lostPackets, isRoundStart)
+	}
+
 	if isRoundStart {
 		b.numLossEventsInRound = 0
 		b.bytesLostInRound = 0
@@ -668,6 +722,9 @@ func (b *bbrSender) PacingRate() Bandwidth {
 	}
 	if b.carefulResume != nil {
 		rate = b.carefulResume.pacingRate(rate)
+	}
+	if b.policer != nil {
+		rate = b.policer.pacingRate(b, rate)
 	}
 	return rate
 }
@@ -759,7 +816,7 @@ func (b *bbrSender) enterProbeBandwidthMode(now monotime.Time) {
 	// Pick a random offset for the gain cycle out of {0, 2..7} range. 1 is
 	// excluded because in that case increased gain and decreased gain would not
 	// follow each other.
-	b.cycleCurrentOffset = int(rand.Int31n(congestion.PacketsPerConnectionID)) % (gainCycleLength - 1)
+	b.cycleCurrentOffset = int(b.randInt31n(congestion.PacketsPerConnectionID)) % (gainCycleLength - 1)
 	if b.cycleCurrentOffset >= 1 {
 		b.cycleCurrentOffset += 1
 	}

@@ -56,6 +56,11 @@ type ServiceOptions struct {
 	// the congestion control parameters saved there for the peer's address.
 	CarefulResume *congestion_meta2.CarefulResumeStore
 
+	// BBRPolicerDetection makes BBR look for a token-bucket policer on each
+	// path, and hold its pacing rate at the rate of the policer while one is
+	// there. See congestion_meta2/policer.go.
+	BBRPolicerDetection bool
+
 	// BrutalPolicingAware makes Brutal lower its rate when the path cannot carry
 	// it, and never send above the negotiated rate. Random loss does not lower the rate.
 	BrutalPolicingAware bool
@@ -87,6 +92,7 @@ type Service[U comparable] struct {
 	masqueradeHandler     http.Handler
 	quicListener          io.Closer
 	bbrProfile            congestion_meta2.Profile
+	bbrPolicer            bool
 	carefulResume         *congestion_meta2.CarefulResumeStore
 	realmServer           *realm.Server
 }
@@ -159,6 +165,7 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		handler:               options.Handler,
 		masqueradeHandler:     options.MasqueradeHandler,
 		bbrProfile:            bbrProfile,
+		bbrPolicer:            options.BBRPolicerDetection,
 		carefulResume:         options.CarefulResume,
 		realmServer:           realmServer,
 	}, nil
@@ -297,20 +304,15 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// The client's rx is for the whole connection, and Brutal on each path
 			// would send it on every path, so the paths a client adds use BBR.
 			s.quicConn.SetPathCongestionControl(func() congestion.CongestionControl {
-				return congestion_meta2.NewBbrSenderWithProfile(s.quicConn.InitialPacketSize(), s.bbrProfile)
+				return congestion_meta2.NewBbrSenderWithOptions(s.quicConn.InitialPacketSize(), s.bbrOptions(nil))
 			})
 		} else {
 			// Careful Resume applies to the first path only: the parameters saved for the
 			// client's address were measured on that path, not on the paths it adds.
-			s.quicConn.SetCongestionControl(congestion_meta2.NewBbrSenderWithCarefulResume(
-				s.quicConn.InitialPacketSize(),
-				s.bbrProfile,
-				s.carefulResume,
-				s.quicConn.RemoteAddr(),
-				s.logger,
-			))
+			// The policer detection applies to every path.
+			s.quicConn.SetCongestionControl(congestion_meta2.NewBbrSenderWithOptions(s.quicConn.InitialPacketSize(), s.bbrOptions(s.quicConn.RemoteAddr())))
 			s.quicConn.SetPathCongestionControl(func() congestion.CongestionControl {
-				return congestion_meta2.NewBbrSenderWithProfile(s.quicConn.InitialPacketSize(), s.bbrProfile)
+				return congestion_meta2.NewBbrSenderWithOptions(s.quicConn.InitialPacketSize(), s.bbrOptions(nil))
 			})
 			// The server sends with BBR here. The client is told to do the same
 			// only when the server ignores its bandwidth, as Hysteria does: a
@@ -462,4 +464,20 @@ func (c *serverConn) Close() error {
 	// but a past write deadline does; buffered data and the FIN are unaffected.
 	c.Stream.SetWriteDeadline(time.Now())
 	return err
+}
+
+// bbrOptions returns the options of the BBR sender of a path. firstPath is
+// the address of the client on the first path of a connection, and nil for a
+// path that the client added.
+func (s *Service[U]) bbrOptions(firstPath net.Addr) congestion_meta2.SenderOptions {
+	options := congestion_meta2.SenderOptions{
+		Profile:          s.bbrProfile,
+		PolicerDetection: s.bbrPolicer,
+		Logger:           s.logger,
+	}
+	if firstPath != nil {
+		options.CarefulResume = s.carefulResume
+		options.RemoteAddr = firstPath
+	}
+	return options
 }
