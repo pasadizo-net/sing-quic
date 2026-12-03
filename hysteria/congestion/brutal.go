@@ -14,6 +14,10 @@ const (
 	minSampleCount             = 50
 	minAckRate                 = 0.8
 	congestionWindowMultiplier = 2
+	// The congestion window is never under this many packets. A low rate on a
+	// short path (the floor of a budget on a LAN) gives a window of less than one
+	// byte, and a sender with such a window never sends, so its rate never grows.
+	minCongestionWindowPackets = 2
 	debugPrintInterval         = 2
 )
 
@@ -47,8 +51,12 @@ type BrutalOptions struct {
 	// has no budget. See budget.go.
 	Budget    string
 	BudgetBPS uint64
-	Debug     bool
-	Logger    logger.Logger
+	// BudgetWeight is the weight of the sender in its budget: senders that are
+	// held by the budget have parts of it in proportion to their weights. Zero
+	// is one.
+	BudgetWeight uint32
+	Debug        bool
+	Logger       logger.Logger
 }
 
 type pktInfo struct {
@@ -82,7 +90,7 @@ func NewBrutalSenderWithOptions(bps uint64, initialMaxDatagramSize congestion.By
 		logger:          options.Logger,
 	}
 	if options.Budget != "" && options.BudgetBPS > 0 {
-		bs.budget = joinSharedBudget(options.Budget, options.BudgetBPS, bps, options.Logger)
+		bs.budget = joinSharedBudget(options.Budget, options.BudgetBPS, options.BudgetWeight, bps, options.Logger)
 	}
 	if options.PolicingAware {
 		var logf func(format string, a ...any)
@@ -148,7 +156,8 @@ func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
 	if rtt <= 0 {
 		return 10240
 	}
-	return congestion.ByteCount(float64(b.sendRate()) * rtt.Seconds() * congestionWindowMultiplier)
+	window := congestion.ByteCount(float64(b.sendRate()) * rtt.Seconds() * congestionWindowMultiplier)
+	return max(window, minCongestionWindowPackets*b.maxDatagramSize)
 }
 
 func (b *BrutalSender) OnPacketSent(sentTime monotime.Time, bytesInFlight congestion.ByteCount,

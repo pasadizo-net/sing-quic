@@ -36,6 +36,10 @@ type budgetLane struct {
 	closeAt, vanishAt time.Duration
 	policingAware     bool
 	limit             float64 // the rate of a policer on the path of this lane
+	// load is the rate of the data of a busy lane, in bytes per second. A lane
+	// without load sends all it may.
+	load   float64
+	weight uint32 // of the sender in the budget
 }
 
 type budgetSim struct {
@@ -64,6 +68,7 @@ type budgetSimLane struct {
 	nextNumber    congestion.PacketNumber
 	nextKeepAlive time.Duration
 	tokens        float64
+	backlog       float64 // the bytes of a lane with load that wait to be sent
 	gone          bool
 }
 
@@ -135,6 +140,7 @@ func runBudgetSim(sim budgetSim) *budgetSimResult {
 			PolicingAware: spec.policingAware,
 			Budget:        sim.name,
 			BudgetBPS:     uint64(sim.budget),
+			BudgetWeight:  spec.weight,
 		})
 		lane.sender.SetRTTStatsProvider(&simRTTStats{smoothed: sim.rtt})
 		lane.tokens = spec.limit * simBurst.Seconds()
@@ -196,12 +202,17 @@ func runBudgetSim(sim budgetSim) *budgetSimResult {
 			busy := !lane.idle && elapsed >= lane.from && (lane.to == 0 || elapsed < lane.to)
 			if busy {
 				packets = -1
+				if lane.load > 0 {
+					lane.backlog = min(max(lane.backlog, 0)+lane.load*simTick.Seconds(), lane.load*budgetInterval.Seconds())
+					packets = int(lane.backlog / float64(simPacketSize))
+				}
 			} else if lane.keepAlive > 0 && elapsed >= lane.nextKeepAlive {
 				lane.nextKeepAlive += lane.keepAlive
 				packets = max(1, lane.keepAlivePackets)
 			}
 			for packets != 0 && lane.sender.CanSend(lane.bytesInFlight) && lane.sender.HasPacingBudget(now) {
 				packets--
+				lane.backlog -= float64(simPacketSize)
 				packet := budgetSimPacket{number: lane.nextNumber, sent: now}
 				lane.nextNumber++
 				packet.lost = sim.loss > 0 && random.Float64() < sim.loss
@@ -367,6 +378,33 @@ func TestBudgetSimLaneStarts(t *testing.T) {
 			requireUnderBudget(t, result, budgetSimRate, duration)
 		})
 	}
+}
+
+// A lane starts at the floor beside a busy lane, on a path with a round trip so
+// short that the floor gives a congestion window of less than one byte: the
+// loopback interface, or a LAN, with a small budget. The window of a sender is
+// never under two packets, so the lane still sends and its share grows.
+func TestBudgetSimLaneStartsOnShortPath(t *testing.T) {
+	t.Parallel()
+	const (
+		budgetRate = 8 * simMbit
+		duration   = 3 * time.Second
+		startAt    = time.Second
+	)
+	lanes := busyLanes(2, budgetRate)
+	lanes[1].from = startAt
+	result := runBudgetSim(budgetSim{name: testBudgetName(t), budget: budgetRate, lanes: lanes, rtt: 100 * time.Microsecond, duration: duration})
+	fair := budgetRate / 2.0
+	reached := result.reached(1, startAt, 0.9*fair)
+	after := result.rate(1, startAt+time.Second, duration)
+	t.Logf("a lane starts beside a busy lane on a 100 µs path: 90%% of its fair share after %v, %.2f Mbit/s later (fair %.2f)", reached, simMbits(after), simMbits(fair))
+	if reached < 0 || reached > 500*time.Millisecond {
+		t.Errorf("the lane had 90%% of its fair share after %v, not within 500 ms", reached)
+	}
+	if after < 0.9*fair || after > 1.1*fair {
+		t.Errorf("the lane sent %.2f Mbit/s later, more than 10%% from its fair share", simMbits(after))
+	}
+	requireUnderBudget(t, result, budgetRate, duration)
 }
 
 // A lane that stops beside a busy lane: the time until the other has the budget.
