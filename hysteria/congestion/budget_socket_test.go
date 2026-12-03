@@ -5,6 +5,7 @@ package congestion
 import (
 	"bufio"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -24,21 +25,33 @@ import (
 func TestShareAcrossIsOneBudget(t *testing.T) {
 	t.Parallel()
 	const rate = 190.0
-	busy := budgetDemand{demand: 1000, asked: 1000, count: 1}
+	busy := budgetDemand{demand: 1000, asked: 1000, weight: 1, count: 1}
 	for _, test := range []struct {
 		name      string
 		processes [][]budgetDemand
 		want      []float64
 	}{
 		{"one sender and three", [][]budgetDemand{{busy}, {busy, busy, busy}}, []float64{47.5, 142.5}},
-		{"counts", [][]budgetDemand{{busy}, {{demand: 1000, asked: 1000, count: 3}}}, []float64{47.5, 142.5}},
+		{"counts", [][]budgetDemand{{busy}, {{demand: 1000, asked: 1000, weight: 1, count: 3}}}, []float64{47.5, 142.5}},
 		// The rates of TestBudgetOwnRates: 20, 40, 65 and 65.
-		{"own rates", [][]budgetDemand{{{20, 20, 1}, {190, 190, 1}}, {{40, 40, 1}, {190, 190, 1}}}, []float64{85, 105}},
+		{"own rates", [][]budgetDemand{{{20, 20, 1, 1}, {190, 190, 1, 1}}, {{40, 40, 1, 1}, {190, 190, 1, 1}}}, []float64{85, 105}},
 		// An idle process keeps its demand, the busy one has the rest.
-		{"idle", [][]budgetDemand{{busy}, {{demand: 2, asked: 190, count: 2}}}, []float64{186, 4}},
+		{"idle", [][]budgetDemand{{busy}, {{demand: 2, asked: 190, weight: 1, count: 2}}}, []float64{186, 4}},
 		// Nobody asks for the whole rate: the rest goes to the processes in equal parts.
-		{"slack", [][]budgetDemand{{{10, 10, 1}}, {{20, 20, 1}}, nil}, []float64{10 + 160.0/3, 20 + 160.0/3, 160.0 / 3}},
+		{"slack", [][]budgetDemand{{{10, 10, 1, 1}}, {{20, 20, 1, 1}}, nil}, []float64{10 + 160.0/3, 20 + 160.0/3, 160.0 / 3}},
 		{"nobody", [][]budgetDemand{nil, nil}, []float64{95, 95}},
+		// Busy senders of weights 3 and 1 in two processes: 3/4 and 1/4.
+		{"weights", [][]budgetDemand{{{1000, 1000, 3, 1}}, {busy}}, []float64{142.5, 47.5}},
+		// Weights 4 in one process and 1, 1, 1 in the other: 4/7 and 3/7.
+		{"weights and counts", [][]budgetDemand{{{1000, 1000, 4, 1}}, {{1000, 1000, 1, 3}}}, []float64{190 * 4.0 / 7, 190 * 3.0 / 7}},
+		// A sender of weight 4 that asks for less than its part keeps its demand,
+		// and the senders of weight 1 share the rest.
+		{"light weight", [][]budgetDemand{{{19, 19, 4, 1}}, {{1000, 1000, 1, 2}}}, []float64{19, 171}},
+		// Weights 2 and 1 in each process: the demands per unit of weight are
+		// filled from the lowest up, across the processes. 40 for the sender of
+		// weight 2 that asks for 40, and 150 for the others in parts of 2, 1, 1:
+		// 75, 37.5, 37.5.
+		{"weights across", [][]budgetDemand{{{40, 40, 2, 1}, {1000, 1000, 1, 1}}, {{1000, 1000, 2, 1}, {1000, 1000, 1, 1}}}, []float64{77.5, 112.5}},
 	} {
 		shares := shareAcross(rate, test.processes)
 		var sum float64
@@ -56,36 +69,44 @@ func TestShareAcrossIsOneBudget(t *testing.T) {
 
 func TestCompactBudgetDemands(t *testing.T) {
 	t.Parallel()
-	demands := compactBudgetDemands([]budgetDemand{{5, 9, 1}, {1, 9, 1}, {5, 9, 1}, {5, 8, 1}, {1, 9, 2}})
-	want := []budgetDemand{{1, 9, 3}, {5, 8, 1}, {5, 9, 2}}
+	demands := compactBudgetDemands([]budgetDemand{{5, 9, 1, 1}, {1, 9, 1, 1}, {5, 9, 1, 1}, {5, 8, 1, 1}, {1, 9, 1, 2}})
+	want := []budgetDemand{{1, 9, 1, 3}, {5, 8, 1, 1}, {5, 9, 1, 2}}
 	if fmt.Sprint(demands) != fmt.Sprint(want) {
 		t.Errorf("merged %v, want %v", demands, want)
 	}
+	weighted := compactBudgetDemands([]budgetDemand{{5, 9, 2, 1}, {5, 9, 1, 1}, {5, 9, 2, 1}, {6, 9, 3, 1}})
+	wantWeighted := []budgetDemand{{6, 9, 3, 1}, {5, 9, 2, 2}, {5, 9, 1, 1}}
+	if fmt.Sprint(weighted) != fmt.Sprint(wantWeighted) {
+		t.Errorf("merged %v, want %v, by demand for the weight", weighted, wantWeighted)
+	}
 	many := make([]budgetDemand, 3*budgetMaxDemands+5)
-	var weighted float64
+	var demanded, weights float64
 	for i := range many {
-		many[i] = budgetDemand{demand: float64(i), asked: float64(2 * i), count: 1}
-		weighted += float64(i)
+		many[i] = budgetDemand{demand: float64(i), asked: float64(2 * i), weight: float64(1 + i%3), count: 1}
+		demanded += float64(i)
+		weights += many[i].weight
 	}
 	demands = compactBudgetDemands(many)
 	if len(demands) > budgetMaxDemands {
 		t.Fatalf("%d demands after the merge, want %d at most", len(demands), budgetMaxDemands)
 	}
 	var count uint32
-	var sum float64
+	var sum, weightSum float64
 	for _, demand := range demands {
 		count += demand.count
 		sum += demand.demand * float64(demand.count)
+		weightSum += demand.weight * float64(demand.count)
 	}
-	if count != uint32(len(many)) || sum < weighted-1e-6 || sum > weighted+1e-6 {
-		t.Errorf("the merge has %d senders and demands of %.0f together, want %d and %.0f", count, sum, len(many), weighted)
+	if count != uint32(len(many)) || sum < demanded-1e-6 || sum > demanded+1e-6 || weightSum < weights-1e-6 || weightSum > weights+1e-6 {
+		t.Errorf("the merge has %d senders, demands of %.0f and weights of %.0f together, want %d, %.0f and %.0f",
+			count, sum, weightSum, len(many), demanded, weights)
 	}
 }
 
 func TestBudgetMessages(t *testing.T) {
 	t.Parallel()
 	var buffer strings.Builder
-	demands := []budgetDemand{{100, 200, 1}, {300, 300, 7}}
+	demands := []budgetDemand{{100, 200, 2.5, 1}, {300, 300, 1, 7}}
 	if writeBudgetHello(&buffer) != nil || writeBudgetDemands(&buffer, 1234, demands) != nil || writeBudgetShare(&buffer, 5000, 4000) != nil {
 		t.Fatal("cannot write")
 	}
@@ -104,11 +125,12 @@ func TestBudgetMessages(t *testing.T) {
 		t.Fatalf("share: %d %d %v", rate, share, err)
 	}
 
-	demandsMessage := func(count uint32) []byte {
+	weightedMessage := func(weight float64, count uint32) []byte {
 		var message strings.Builder
-		writeBudgetDemands(&message, 0, []budgetDemand{{1, 1, count}})
+		writeBudgetDemands(&message, 0, []budgetDemand{{1, 1, weight, count}})
 		return []byte(message.String())[3:]
 	}
+	demandsMessage := func(count uint32) []byte { return weightedMessage(1, count) }
 	if decodeBudgetHello(budgetMessageHello, []byte("pzbudgeX\x01")) == nil ||
 		decodeBudgetHello(budgetMessageHello, []byte("pzbudget\x02")) == nil ||
 		decodeBudgetHello(budgetMessageDemands, []byte("pzbudget\x01")) == nil {
@@ -122,6 +144,11 @@ func TestBudgetMessages(t *testing.T) {
 	}
 	if _, _, err := decodeBudgetDemands(budgetMessageDemands, demandsMessage(0)); err == nil {
 		t.Error("a demand of no senders is taken")
+	}
+	for _, weight := range []float64{0, 0.5, math.NaN(), math.Inf(1), budgetMaxWeight + 1} {
+		if _, _, err := decodeBudgetDemands(budgetMessageDemands, weightedMessage(weight, 1)); err == nil {
+			t.Errorf("a demand of weight %v is taken", weight)
+		}
 	}
 	if _, _, err := decodeBudgetDemands(budgetMessageShare, demandsMessage(1)); err == nil {
 		t.Error("demands of another kind are taken")
@@ -256,9 +283,21 @@ const realtimeRTT = 20 * time.Millisecond
 // startRealtimeLanes starts one lane for each budget name, all in one goroutine.
 func startRealtimeLanes(t *testing.T, budgets ...string) *realtimeLanes {
 	t.Helper()
+	return startWeightedRealtimeLanes(t, budgets, nil)
+}
+
+// startWeightedRealtimeLanes starts one lane for each budget name, with the
+// weight of the same index (one without), all in one goroutine.
+func startWeightedRealtimeLanes(t *testing.T, budgets []string, weights []uint32) *realtimeLanes {
+	t.Helper()
 	lanes := &realtimeLanes{stop: make(chan struct{}), done: make(chan struct{})}
-	for _, name := range budgets {
-		sender := NewBrutalSenderWithOptions(uint64(testSocketRate), simPacketSize, BrutalOptions{Budget: name, BudgetBPS: uint64(testSocketRate)})
+	for i, name := range budgets {
+		var weight uint32
+		if i < len(weights) {
+			weight = weights[i]
+		}
+		sender := NewBrutalSenderWithOptions(uint64(testSocketRate), simPacketSize,
+			BrutalOptions{Budget: name, BudgetBPS: uint64(testSocketRate), BudgetWeight: weight})
 		sender.SetRTTStatsProvider(&simRTTStats{smoothed: realtimeRTT})
 		lanes.lanes = append(lanes.lanes, &realtimeLane{sender: sender})
 	}
@@ -372,6 +411,22 @@ func TestBudgetSocketSplitsOneRate(t *testing.T) {
 	time.Sleep(time.Second)
 	quarter := testSocketRate / 4
 	requireRates(t, "1+3 senders", lanes.measure(2*time.Second), []float64{quarter, quarter, quarter, quarter})
+}
+
+// Two budgets on one socket split one rate by the weights of their senders, as
+// one budget would: a sender of weight 1 in the coordinator and one of weight 3
+// in the other process have a quarter and three quarters, not a half each. The
+// weight of the sender of the peer reaches the coordinator in its demands.
+func TestBudgetSocketSplitsByWeight(t *testing.T) {
+	t.Parallel()
+	path := testSocketPath(t)
+	first, second := testBudgetName(t), testBudgetName(t)
+	openTestSocket(t, first, path, testSocketRate, nil)
+	peer := openTestSocket(t, second, path, testSocketRate, nil)
+	lanes := startWeightedRealtimeLanes(t, []string{first, second}, []uint32{1, 3})
+	waitFor(t, time.Second, "the peer has a share", peer.hasShare)
+	time.Sleep(time.Second)
+	requireRates(t, "weights 1 and 3", lanes.measure(2*time.Second), []float64{testSocketRate / 4, 3 * testSocketRate / 4})
 }
 
 // The coordinator ends: another process takes over within a few intervals, the

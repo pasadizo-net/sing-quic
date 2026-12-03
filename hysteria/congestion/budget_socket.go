@@ -31,22 +31,23 @@ import (
 // The first process that finds no other one on the socket listens on it, and
 // is the coordinator. The others connect to it. Every budgetInterval each
 // process makes the split of its own budget, and a process that is not the
-// coordinator sends what its senders ask for to the coordinator: the demand and
-// the rate of each sender, as the split computed them (see split). The
-// coordinator splits the rate of the budget between all senders of all
-// processes, as one budget in one process would, and sends each process the sum
-// of the shares of its senders. A process then splits its share between its own
-// senders, with the same demands, so each sender gets what it would get in one
-// budget, one interval later. A smaller share lowers the shares of the senders
-// at once.
+// coordinator sends what its senders ask for to the coordinator: the demand, the
+// rate and the weight of each sender, as the split computed them (see split).
+// The coordinator splits the rate of the budget between all senders of all
+// processes, as one budget in one process would, weighted max-min fair by
+// demand, and sends each process the sum of the shares of its senders. A process
+// then splits its share between its own senders, with the same demands and
+// weights, so each sender gets what it would get in one budget, one interval
+// later. A smaller share lowers the shares of the senders at once.
 //
 // Two things in the Brutal sender matter more here than in one process. A
 // share changes while the senders of the process wait for their pacers, so a
 // sender in a budget looks at its share again every budgetWake; without it a
 // sender that waits for a packet at a low rate seems idle to the next splits
 // when its share grows, and stays low. And a sender with no share yet, on a
-// short round trip, would have a window of zero bytes and never send again,
-// so its window is one packet at least.
+// short round trip, would have a window of zero bytes and never send again;
+// the window of a Brutal sender is two packets at least
+// (minCongestionWindowPackets).
 //
 // A process that loses its coordinator keeps its last share, and connects again
 // or becomes the coordinator itself at its next interval. When no coordinator
@@ -88,12 +89,14 @@ const (
 	budgetMaxDemands = 1024
 	// The most senders of one demand.
 	budgetMaxCount = 1 << 20
+	// The highest weight of a sender: the highest weight that the options name.
+	budgetMaxWeight = math.MaxUint32
 
 	budgetProtocolVersion = 1
 	budgetMessageHello    = 'H'
 	budgetMessageDemands  = 'D'
 	budgetMessageShare    = 'S'
-	budgetDemandSize      = 8 + 8 + 4
+	budgetDemandSize      = 8 + 8 + 8 + 4
 
 	// budgetUnlinked is the limit of a process that has no share: it sends at
 	// the rate of its own budget.
@@ -154,10 +157,10 @@ type budgetPeer struct {
 }
 
 // budgetDemand is what count senders of a process ask for, each of them: the
-// demand and the rate of a member in split.
+// demand, the rate and the weight of a member in split.
 type budgetDemand struct {
-	demand, asked float64
-	count         uint32
+	demand, asked, weight float64
+	count                 uint32
 }
 
 // capacity is what the members of the budget split: the share of this process
@@ -622,7 +625,7 @@ func (b *SharedBudget) demands() []budgetDemand {
 	b.access.Lock()
 	demands := make([]budgetDemand, 0, len(b.members))
 	for _, member := range b.members {
-		demands = append(demands, budgetDemand{demand: member.demand, asked: member.asked, count: 1})
+		demands = append(demands, budgetDemand{demand: member.demand, asked: member.asked, weight: member.weight, count: 1})
 	}
 	b.access.Unlock()
 	return compactBudgetDemands(demands)
@@ -630,15 +633,17 @@ func (b *SharedBudget) demands() []budgetDemand {
 
 // compactBudgetDemands merges equal demands into one with their count. When
 // there are more than budgetMaxDemands left, it merges neighbouring demands,
-// from the lowest up, into their mean, which makes the split between the
-// processes less exact.
+// from the lowest for the weight up, into their mean, which keeps the sums of
+// the demands and of the weights and makes the split between the processes
+// less exact.
 func compactBudgetDemands(demands []budgetDemand) []budgetDemand {
 	slices.SortFunc(demands, func(x, y budgetDemand) int {
-		return cmp.Or(cmp.Compare(x.demand, y.demand), cmp.Compare(x.asked, y.asked))
+		return cmp.Or(cmp.Compare(x.demand/x.weight, y.demand/y.weight), cmp.Compare(x.asked, y.asked), cmp.Compare(x.weight, y.weight))
 	})
 	merged := demands[:0]
 	for _, demand := range demands {
-		if n := len(merged); n > 0 && merged[n-1].demand == demand.demand && merged[n-1].asked == demand.asked {
+		if n := len(merged); n > 0 && merged[n-1].demand == demand.demand && merged[n-1].asked == demand.asked &&
+			merged[n-1].weight == demand.weight {
 			merged[n-1].count += demand.count
 		} else {
 			merged = append(merged, demand)
@@ -654,19 +659,22 @@ func compactBudgetDemands(demands []budgetDemand) []budgetDemand {
 		for _, demand := range merged[start:min(start+size, len(merged))] {
 			mean.demand += demand.demand * float64(demand.count)
 			mean.asked += demand.asked * float64(demand.count)
+			mean.weight += demand.weight * float64(demand.count)
 			mean.count += demand.count
 		}
 		mean.demand /= float64(mean.count)
 		mean.asked /= float64(mean.count)
+		mean.weight /= float64(mean.count)
 		means = append(means, mean)
 	}
 	return means
 }
 
 // shareAcross splits the rate between the senders of all processes as split
-// does between the members of one budget, and gives the sum of the shares of
-// the senders of each process. What no sender asks for goes to the processes in
-// equal parts, so that a sender that starts in any of them starts at once.
+// does between the members of one budget, weighted max-min fair by demand, and
+// gives the sum of the shares of the senders of each process. What no sender
+// asks for goes to the processes in equal parts, so that a sender that starts in
+// any of them starts at once.
 func shareAcross(rate float64, processes [][]budgetDemand) []float64 {
 	type sender struct {
 		budgetDemand
@@ -675,35 +683,37 @@ func shareAcross(rate float64, processes [][]budgetDemand) []float64 {
 	}
 	var (
 		senders []sender
-		count   float64
+		weights float64
 	)
 	for process, demands := range processes {
 		for _, demand := range demands {
 			senders = append(senders, sender{budgetDemand: demand, process: process})
-			count += float64(demand.count)
+			weights += demand.weight * float64(demand.count)
 		}
 	}
+	// The demands, from the lowest for the weight up: each sender gets its
+	// demand, or its weighted part of what is left if that is less.
 	slices.SortFunc(senders, func(x, y sender) int {
-		return cmp.Compare(x.demand, y.demand)
+		return cmp.Compare(x.demand/x.weight, y.demand/y.weight)
 	})
-	left, remaining := rate, count
+	left, unserved := rate, weights
 	for i := range senders {
 		sender := &senders[i]
-		sender.next = min(sender.demand, left/remaining)
+		sender.next = min(sender.demand, left*sender.weight/unserved)
 		left -= sender.next * float64(sender.count)
-		remaining -= float64(sender.count)
+		unserved -= sender.weight * float64(sender.count)
 	}
 	if left > 1 {
 		slices.SortFunc(senders, func(x, y sender) int {
-			return cmp.Compare(x.asked-x.next, y.asked-y.next)
+			return cmp.Compare((x.asked-x.next)/x.weight, (y.asked-y.next)/y.weight)
 		})
-		remaining = count
+		unserved = weights
 		for i := range senders {
 			sender := &senders[i]
-			extra := max(0, min(sender.asked-sender.next, left/remaining))
+			extra := max(0, min(sender.asked-sender.next, left*sender.weight/unserved))
 			sender.next += extra
 			left -= extra * float64(sender.count)
-			remaining -= float64(sender.count)
+			unserved -= sender.weight * float64(sender.count)
 		}
 	}
 	shares := make([]float64, len(processes))
@@ -724,8 +734,9 @@ func shareAcross(rate float64, processes [][]budgetDemand) []float64 {
 //   - hello, from a process to the coordinator, first: budgetHelloMagic and the
 //     version of the protocol in one byte.
 //   - demands, from a process to the coordinator, every interval: its share, and
-//     then for each demand the demand, the rate and the count of its senders,
-//     in 8, 8 and 4 bytes.
+//     then for each demand the demand, the rate, the weight and the count of its
+//     senders, in 8, 8, 8 and 4 bytes. The weight is a float64 (IEEE 754
+//     binary64), because a merged demand has the mean weight of its senders.
 //   - share, from the coordinator to a process, every interval: the rate of the
 //     budget and the share of the process.
 func writeBudgetMessage(w io.Writer, kind byte, payload []byte) error {
@@ -767,6 +778,7 @@ func writeBudgetDemands(w io.Writer, using uint64, demands []budgetDemand) error
 	for _, demand := range demands {
 		payload = binary.BigEndian.AppendUint64(payload, uint64(demand.demand))
 		payload = binary.BigEndian.AppendUint64(payload, uint64(demand.asked))
+		payload = binary.BigEndian.AppendUint64(payload, math.Float64bits(demand.weight))
 		payload = binary.BigEndian.AppendUint32(payload, demand.count)
 	}
 	return writeBudgetMessage(w, budgetMessageDemands, payload)
@@ -785,10 +797,15 @@ func decodeBudgetDemands(kind byte, payload []byte) (float64, []budgetDemand, er
 		demand := budgetDemand{
 			demand: float64(binary.BigEndian.Uint64(data)),
 			asked:  float64(binary.BigEndian.Uint64(data[8:])),
-			count:  binary.BigEndian.Uint32(data[16:]),
+			weight: math.Float64frombits(binary.BigEndian.Uint64(data[16:])),
+			count:  binary.BigEndian.Uint32(data[24:]),
 		}
 		if demand.count == 0 || demand.count > budgetMaxCount {
 			return 0, nil, E.New("a demand of ", demand.count, " senders")
+		}
+		// The negation also refuses NaN.
+		if !(demand.weight >= 1 && demand.weight <= budgetMaxWeight) {
+			return 0, nil, E.New("a demand of weight ", demand.weight)
 		}
 		demand.demand = min(demand.demand, demand.asked)
 		demands = append(demands, demand)

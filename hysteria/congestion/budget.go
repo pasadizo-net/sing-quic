@@ -50,6 +50,9 @@ import (
 // never takes the whole budget from a busy sender with a low weight. A strict
 // priority would let one class starve the others, and a weight of a hundred
 // beside senders of weight one comes close to it where that is what is wanted.
+// The weights hold across processes too: a budget socket splits the rate between
+// the senders of all its processes with the same weighted split (see
+// budget_socket.go).
 //
 // The sum of the shares is never above the rate of the budget. Each sender
 // paces with a token bucket of its own, whose burst is ten packets or four
