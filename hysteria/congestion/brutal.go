@@ -137,7 +137,14 @@ func (b *BrutalSender) SetRTTStatsProvider(rttStats congestion.RTTStatsProvider)
 }
 
 func (b *BrutalSender) TimeUntilSend(bytesInFlight congestion.ByteCount) monotime.Time {
-	return b.pacer.TimeUntilSend()
+	next := b.pacer.TimeUntilSend()
+	if b.budget != nil && !next.IsZero() {
+		// The time of the pacer comes from the share when the sender asked. A
+		// share that grows while the sender waits must not wait for it: at the
+		// floor of the budget one packet takes almost half a second.
+		next = min(next, monotime.Now().Add(budgetWake))
+	}
+	return next
 }
 
 func (b *BrutalSender) HasPacingBudget(now monotime.Time) bool {
