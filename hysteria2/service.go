@@ -106,6 +106,7 @@ type Service[U comparable] struct {
 	bbrPolicer            bool
 	carefulResume         *congestion_meta2.CarefulResumeStore
 	realmServer           *realm.Server
+	connections           qtls.ConnectionSet
 }
 
 func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
@@ -243,6 +244,13 @@ func (s *Service[U]) Reset() {
 	}
 }
 
+// ConnectionStats returns the statistics of each QUIC connection that the
+// service accepted and that is open, authenticated or not. The counters of a
+// connection start at zero and are gone when it closes.
+func (s *Service[U]) ConnectionStats() []quic.ConnectionStats {
+	return s.connections.Stats()
+}
+
 func (s *Service[U]) loopConnections(listener qtls.Listener) {
 	for {
 		connection, err := listener.Accept(s.ctx)
@@ -259,6 +267,7 @@ func (s *Service[U]) loopConnections(listener qtls.Listener) {
 }
 
 func (s *Service[U]) handleConnection(connection *quic.Conn) {
+	s.connections.Add(connection)
 	session := &serverSession[U]{
 		Service:    s,
 		ctx:        s.ctx,
