@@ -200,22 +200,27 @@ func openTestSocket(t *testing.T, name, path string, rate float64, log logger.Lo
 	return closer.(*budgetSocket)
 }
 
+// link is the link of the budget of the socket now.
+func (s *budgetSocket) link() *budgetLink {
+	return s.budget.link.Load()
+}
+
 func (s *budgetSocket) coordinates() bool {
-	s.link.access.Lock()
-	defer s.link.access.Unlock()
-	return s.link.listener != nil
+	s.link().access.Lock()
+	defer s.link().access.Unlock()
+	return s.link().listener != nil
 }
 
 func (s *budgetSocket) hasShare() bool {
-	s.link.access.Lock()
-	defer s.link.access.Unlock()
-	return s.link.lostAt.IsZero() && s.link.limit.Load() != budgetUnlinked
+	s.link().access.Lock()
+	defer s.link().access.Unlock()
+	return s.link().lostAt.IsZero() && s.link().limit.Load() != budgetUnlinked
 }
 
 func (s *budgetSocket) peers() int {
-	s.link.access.Lock()
-	defer s.link.access.Unlock()
-	return len(s.link.peers)
+	s.link().access.Lock()
+	defer s.link().access.Unlock()
+	return len(s.link().peers)
 }
 
 // waitFor waits until the condition holds, for at most the time.
@@ -403,7 +408,7 @@ func TestBudgetSocketTakeover(t *testing.T) {
 			}
 			var sum uint64
 			for _, socket := range sockets[1:] {
-				limit := socket.link.limit.Load()
+				limit := socket.link().limit.Load()
 				if limit == budgetUnlinked {
 					sum = budgetUnlinked
 					break
@@ -477,7 +482,7 @@ func TestBudgetSocketFallback(t *testing.T) {
 	member := joinSharedBudget(name, uint64(testSocketRate), 1, uint64(testSocketRate), nil)
 	t.Cleanup(member.leave)
 	waitFor(t, time.Second, "a share", socket.hasShare)
-	budget := socket.link.budget
+	budget := socket.link().budget
 	if capacity := budget.capacity(); capacity != share {
 		t.Fatalf("the capacity is %.0f B/s, want the share of %.0f", capacity, share)
 	}
@@ -537,7 +542,7 @@ func TestBudgetSocketGarbage(t *testing.T) {
 	// Each has a half once the grace of the new coordinator is over.
 	waitFor(t, budgetLinkGrace+5*budgetInterval, "a half for each process", func() bool {
 		for _, socket := range []*budgetSocket{coordinator, peer} {
-			if capacity := socket.link.budget.capacity(); capacity < 0.49*testSocketRate || capacity > 0.51*testSocketRate {
+			if capacity := socket.link().budget.capacity(); capacity < 0.49*testSocketRate || capacity > 0.51*testSocketRate {
 				return false
 			}
 		}
@@ -573,7 +578,7 @@ func TestBudgetSocketStaleFile(t *testing.T) {
 	}
 	log := newRecordLogger()
 	socket = openTestSocket(t, testBudgetName(t), path, testSocketRate, log)
-	if socket.coordinates() || socket.link.limit.Load() != budgetUnlinked {
+	if socket.coordinates() || socket.link().limit.Load() != budgetUnlinked {
 		t.Fatal("the budget uses a path that is not a socket")
 	}
 	if content, err := os.ReadFile(path); err != nil || string(content) != "keep" {
@@ -595,10 +600,125 @@ func TestBudgetSocketRateOfTheCoordinator(t *testing.T) {
 	peer := openTestSocket(t, second, path, 2*testSocketRate, log)
 	waitFor(t, time.Second, "the peer has a share", peer.hasShare)
 	time.Sleep(3 * budgetInterval)
-	if capacity := peer.link.budget.capacity(); capacity > testSocketRate/2+1 {
+	if capacity := peer.link().budget.capacity(); capacity > testSocketRate/2+1 {
 		t.Errorf("the peer has %.0f B/s, above the half of the rate of the coordinator", capacity)
 	}
 	if !log.has("warn", "the budget takes the rate of the coordinator") {
 		t.Errorf("no warning: %v", log.messages)
 	}
+}
+
+// Processes that start at once on a path with no socket: one of them
+// coordinates and the others are its peers, whatever the order of their
+// listens. A process that took the file of another one for its own would
+// coordinate alone, and the processes would send up to twice the budget.
+func TestBudgetSocketStartAtOnce(t *testing.T) {
+	t.Parallel()
+	const processes = 8
+	for round := range 50 {
+		path := testSocketPath(t)
+		// Each link stands for a process: they connect at once, without the lock
+		// of the budgets of one process.
+		links := make([]*budgetLink, processes)
+		var group sync.WaitGroup
+		for i := range links {
+			group.Go(func() {
+				socket := &budgetSocket{path: path, rate: testSocketRate, logger: logger.NOP()}
+				links[i] = newBudgetLink(&SharedBudget{name: testBudgetName(t)}, []*budgetSocket{socket})
+			})
+		}
+		group.Wait()
+		waitFor(t, 20*budgetInterval, fmt.Sprint("one coordinator with all the others as peers, round ", round), func() bool {
+			var coordinators, peers int
+			for _, link := range links {
+				link.access.Lock()
+				if link.listener != nil {
+					coordinators++
+					peers += len(link.peers)
+				}
+				link.access.Unlock()
+			}
+			return coordinators == 1 && peers == processes-1
+		})
+		for _, link := range links {
+			link.close()
+		}
+	}
+}
+
+// A reload opens the socket with the new options before it closes the old
+// ones: once the old ones are closed, the budget has the new rate, and the
+// socket of the new path.
+func TestBudgetSocketReload(t *testing.T) {
+	t.Parallel()
+	name := testBudgetName(t)
+	path := testSocketPath(t)
+	old := openTestSocket(t, name, path, testSocketRate, nil)
+	member := joinSharedBudget(name, uint64(testSocketRate), 1, uint64(testSocketRate), nil)
+	t.Cleanup(member.leave)
+	lower := openTestSocket(t, name, path, testSocketRate/2, nil)
+	old.Close()
+	time.Sleep(3 * budgetInterval)
+	if capacity := lower.link().budget.capacity(); capacity > testSocketRate/2+1 {
+		t.Errorf("the capacity is %.0f B/s after a reload to %.0f", capacity, testSocketRate/2)
+	}
+
+	moved := filepath.Join(filepath.Dir(path), "moved.sock")
+	log := newRecordLogger()
+	elsewhere := openTestSocket(t, name, moved, testSocketRate/2, log)
+	if !log.has("warn", "and then moves to "+moved) {
+		t.Errorf("no warning: %v", log.messages)
+	}
+	lower.Close()
+	if !elsewhere.coordinates() || elsewhere.link().path != moved {
+		t.Fatal("the budget did not move to the new path")
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Error("the budget left the old socket file:", err)
+	}
+}
+
+// The coordinator drops a process that keeps its share and connects again: the
+// shares stay within the budget meanwhile, and are halves again after the
+// grace.
+func TestBudgetSocketDropKeepsTheBudget(t *testing.T) {
+	t.Parallel()
+	path := testSocketPath(t)
+	first, second := testBudgetName(t), testBudgetName(t)
+	log := newRecordLogger()
+	coordinator := openTestSocket(t, first, path, testSocketRate, log)
+	peer := openTestSocket(t, second, path, testSocketRate, nil)
+	startRealtimeLanes(t, first, second)
+	waitFor(t, time.Second, "the peer has a share", peer.hasShare)
+	time.Sleep(budgetLinkGrace + 3*budgetInterval)
+
+	var highest uint64
+	sample := func() {
+		if sum := coordinator.link().limit.Load() + peer.link().limit.Load(); sum > highest {
+			highest = sum
+		}
+	}
+	coordinator.link().access.Lock()
+	for dropped := range coordinator.link().peers {
+		dropped.conn.Close()
+	}
+	coordinator.link().access.Unlock()
+	for started := time.Now(); time.Since(started) < budgetLinkGrace+5*budgetInterval; {
+		sample()
+		time.Sleep(time.Millisecond)
+	}
+	if float64(highest) > testSocketRate+2 {
+		t.Errorf("the shares were %d B/s together after the drop, above the budget of %.0f", highest, testSocketRate)
+	}
+	if !log.has("warn", "dropped a process") || coordinator.peers() != 1 {
+		t.Fatal("the peer was not dropped, or is not back")
+	}
+	waitFor(t, budgetLinkGrace+5*budgetInterval, "a half for each process", func() bool {
+		for _, socket := range []*budgetSocket{coordinator, peer} {
+			if capacity := socket.link().budget.capacity(); capacity < 0.45*testSocketRate || capacity > 0.55*testSocketRate {
+				return false
+			}
+		}
+		return true
+	})
 }

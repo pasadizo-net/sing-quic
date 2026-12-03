@@ -14,9 +14,3 @@ const budgetSocketSupported = true
 func isStaleBudgetSocket(err error) bool {
 	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT)
 }
-
-// isBudgetSocketTaken tells if the error of a listen means that another
-// process listens on the socket now.
-func isBudgetSocketTaken(err error) bool {
-	return errors.Is(err, syscall.EADDRINUSE)
-}

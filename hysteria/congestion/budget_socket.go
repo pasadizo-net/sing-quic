@@ -8,10 +8,12 @@ import (
 	"errors"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net"
 	"os"
 	"runtime"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,11 +51,13 @@ import (
 // A process that loses its coordinator keeps its last share, and connects again
 // or becomes the coordinator itself at its next interval. When no coordinator
 // gives it a share for budgetLinkFallback, it sends at the full rate of its own
-// budget, and says so in the log. A new coordinator gives no process more than
-// it sends at for budgetLinkGrace, so that the processes that keep their last
-// share while they connect again are not above the budget together.
+// budget, and says so in the log. A new coordinator, and a coordinator that
+// dropped a process, give no process more than it sends at for budgetLinkGrace,
+// so that the processes that keep their last share while they connect again are
+// not above the budget together. A process that leaves for good frees its share
+// after budgetLinkGrace.
 //
-// A socket file that a process left when it ended (a crash) is removed by the
+// A socket file that a process left when it ended (a crash) is replaced by the
 // next process that finds nobody listening on it. The coordinator checks every
 // interval that the socket file is still its own, and stops being the
 // coordinator when another process replaced it. It gives the socket the mode
@@ -72,8 +76,8 @@ const (
 	budgetLinkTimeout = time.Second
 	// A process keeps its last share for this long without a coordinator.
 	budgetLinkFallback = 3 * time.Second
-	// For this long after a process becomes the coordinator, no process gets
-	// more than it sends at.
+	// For this long after a process becomes the coordinator, or after the
+	// coordinator drops a process, no process gets more than it sends at.
 	budgetLinkGrace        = 5 * budgetInterval
 	budgetLinkWriteTimeout = budgetInterval / 4
 	budgetSocketMode       = 0o660
@@ -103,7 +107,7 @@ const (
 
 var budgetHelloMagic = []byte("pzbudget")
 
-// budgetLinkAccess guards the links of all budgets and their reference counts.
+// budgetLinkAccess guards the links of all budgets and their sockets.
 var budgetLinkAccess sync.Mutex
 
 // budgetLink is the connection of the budget of this process with the budget
@@ -112,7 +116,9 @@ type budgetLink struct {
 	budget *SharedBudget
 	path   string
 	logger logger.Logger
-	refs   int // under budgetLinkAccess
+	// sockets are the openings of the socket of the budget, under
+	// budgetLinkAccess. Their paths may differ from path; see Close.
+	sockets []*budgetSocket
 
 	// limit is the share of this process in bytes per second, or budgetUnlinked.
 	limit atomic.Uint64
@@ -129,11 +135,11 @@ type budgetLink struct {
 	// conn is the connection to the coordinator.
 	conn net.Conn
 	// listener is set while this process is the coordinator, own is its socket
-	// file, since the time it became the coordinator.
-	listener *net.UnixListener
-	own      os.FileInfo
-	since    time.Time
-	peers    map[*budgetPeer]struct{}
+	// file. Until graceUntil no process gets more than it sends at.
+	listener   *net.UnixListener
+	own        os.FileInfo
+	graceUntil time.Time
+	peers      map[*budgetPeer]struct{}
 
 	done  chan struct{}
 	group sync.WaitGroup
@@ -169,8 +175,13 @@ func (b *SharedBudget) capacity() float64 {
 // OpenSharedBudgetSocket makes the budget with the name one budget with the
 // budgets of the other processes that open the socket at path, until Close.
 // budgetBPS is the rate of the budget in bytes per second; the rate of the
-// process that coordinates wins. A budget has one socket: a second path for the
-// same budget is ignored with a warning. Opening the socket does not fail when
+// process that coordinates wins. In this process the budget has the highest rate
+// of the sockets that are open, as it has the highest rate of its senders.
+//
+// A budget has one socket. When it is open on another path already, it stays on
+// that path until all that opened it there closed it, and then moves to the
+// path that was opened last; so a reload that changes the path takes effect
+// once the old outbound or inbound closes. Opening the socket does not fail when
 // no other process can be reached; the budget then works alone, and joins the
 // others when it can.
 func OpenSharedBudgetSocket(name string, budgetBPS uint64, path string, log logger.Logger) (io.Closer, error) {
@@ -190,44 +201,56 @@ func OpenSharedBudgetSocket(name string, budgetBPS uint64, path string, log logg
 		sharedBudgets[name] = budget
 	}
 	sharedBudgetAccess.Unlock()
+	socket := &budgetSocket{budget: budget, path: path, rate: float64(budgetBPS), logger: log}
 	budgetLinkAccess.Lock()
 	defer budgetLinkAccess.Unlock()
 	link := budget.link.Load()
 	if link == nil {
-		link = newBudgetLink(budget, path, float64(budgetBPS), log)
-		budget.link.Store(link)
-	} else {
-		if path != link.path {
-			log.Warn("brutal budget ", name, ": keeps the socket ", link.path, " and ignores ", path)
-		}
-		link.access.Lock()
-		link.rate = max(link.rate, float64(budgetBPS))
-		link.access.Unlock()
+		budget.link.Store(newBudgetLink(budget, []*budgetSocket{socket}))
+		return socket, nil
 	}
-	link.refs++
-	return &budgetSocket{link: link}, nil
+	if path != link.path {
+		log.Warn("brutal budget ", name, ": keeps the socket ", link.path, " while it is open, and then moves to ", path)
+	}
+	link.sockets = append(link.sockets, socket)
+	link.setRate()
+	return socket, nil
 }
 
+// budgetSocket is one opening of the socket of a budget.
 type budgetSocket struct {
-	link *budgetLink
-	once sync.Once
+	budget *SharedBudget
+	path   string
+	rate   float64 // bytes per second
+	logger logger.Logger
+	once   sync.Once
 }
 
 func (s *budgetSocket) Close() error {
 	s.once.Do(func() {
 		budgetLinkAccess.Lock()
 		defer budgetLinkAccess.Unlock()
-		s.link.refs--
-		if s.link.refs == 0 {
-			s.link.budget.link.CompareAndSwap(s.link, nil)
-			s.link.close()
+		link := s.budget.link.Load()
+		link.sockets = slices.DeleteFunc(link.sockets, func(other *budgetSocket) bool { return other == s })
+		switch {
+		case len(link.sockets) == 0:
+			s.budget.link.Store(nil)
+			link.close()
+		case !slices.ContainsFunc(link.sockets, func(other *budgetSocket) bool { return other.path == link.path }):
+			link.close()
+			s.budget.link.Store(newBudgetLink(s.budget, link.sockets))
+		default:
+			link.setRate()
 		}
 	})
 	return nil
 }
 
-func newBudgetLink(budget *SharedBudget, path string, rate float64, log logger.Logger) *budgetLink {
-	l := &budgetLink{budget: budget, path: path, rate: rate, logger: log, done: make(chan struct{})}
+// newBudgetLink connects the budget over the path of the socket that was opened
+// last.
+func newBudgetLink(budget *SharedBudget, sockets []*budgetSocket) *budgetLink {
+	last := sockets[len(sockets)-1]
+	l := &budgetLink{budget: budget, path: last.path, sockets: sockets, rate: budgetSocketsRate(sockets), logger: last.logger, done: make(chan struct{})}
 	l.limit.Store(budgetUnlinked)
 	l.access.Lock()
 	l.connect(time.Now(), nil)
@@ -235,6 +258,21 @@ func newBudgetLink(budget *SharedBudget, path string, rate float64, log logger.L
 	l.group.Add(1)
 	go l.run()
 	return l
+}
+
+// setRate sets the rate of the link from its sockets, under budgetLinkAccess.
+func (l *budgetLink) setRate() {
+	l.access.Lock()
+	l.rate = budgetSocketsRate(l.sockets)
+	l.access.Unlock()
+}
+
+func budgetSocketsRate(sockets []*budgetSocket) float64 {
+	var rate float64
+	for _, socket := range sockets {
+		rate = max(rate, socket.rate)
+	}
+	return rate
 }
 
 func (l *budgetLink) run() {
@@ -309,9 +347,7 @@ func (l *budgetLink) connect(now time.Time, demands []budgetDemand) {
 		conn.Close()
 	}
 	if isStaleBudgetSocket(err) {
-		err = l.listen(now)
-		if err == nil || isBudgetSocketTaken(err) {
-			// Another process listens now: the next interval connects to it.
+		if err = l.listen(now); err == nil {
 			return
 		}
 	}
@@ -322,33 +358,37 @@ func (l *budgetLink) connect(now time.Time, demands []budgetDemand) {
 }
 
 // listen makes this process the coordinator. A socket file that is there has no
-// process behind it, and is removed.
+// process behind it, and is replaced.
+//
+// The socket is made under a name of its own and then renamed to the path, so
+// the file that this process records as its own is the one it listens on. When
+// two processes listen at once, the later rename wins, and the other one steps
+// down at its next interval, because the file at the path is not its own.
 func (l *budgetLink) listen(now time.Time) error {
-	if info, err := os.Lstat(l.path); err == nil {
-		if info.Mode()&os.ModeSocket == 0 {
-			return E.New(l.path, " is not a socket")
-		}
-		if err = os.Remove(l.path); err != nil && !os.IsNotExist(err) {
-			return err
-		}
+	if info, err := os.Lstat(l.path); err == nil && info.Mode()&os.ModeSocket == 0 {
+		return E.New(l.path, " is not a socket")
 	}
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: l.path, Net: "unix"})
+	temporary := l.path + "." + strconv.FormatUint(uint64(rand.Uint32()), 16)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: temporary, Net: "unix"})
 	if err != nil {
 		return err
 	}
 	// Another process may own the path when this one closes the listener.
 	listener.SetUnlinkOnClose(false)
 	var own os.FileInfo
-	err = os.Chmod(l.path, budgetSocketMode)
+	err = os.Chmod(temporary, budgetSocketMode)
 	if err == nil {
-		own, err = os.Lstat(l.path)
+		own, err = os.Lstat(temporary)
+	}
+	if err == nil {
+		err = os.Rename(temporary, l.path)
 	}
 	if err != nil {
 		listener.Close()
-		os.Remove(l.path)
+		os.Remove(temporary)
 		return err
 	}
-	l.listener, l.own, l.since = listener, own, now
+	l.listener, l.own, l.graceUntil = listener, own, now.Add(budgetLinkGrace)
 	l.peers = make(map[*budgetPeer]struct{})
 	l.lastErr = ""
 	if l.lostAt.IsZero() {
@@ -515,6 +555,11 @@ func (l *budgetLink) readDemands(peer *budgetPeer) {
 	}
 	delete(l.peers, peer)
 	peer.conn.Close()
+	if peer.reported {
+		// The process may keep its share and connect again: its share stays
+		// out of the split until it reports what it sends at.
+		l.graceUntil = time.Now().Add(budgetLinkGrace)
+	}
 	if errors.Is(err, io.EOF) {
 		l.logger.Info("brutal budget ", l.budget.name, ": a process left the budget on ", l.path)
 	} else {
@@ -539,7 +584,7 @@ func (l *budgetLink) coordinate(now time.Time, own []budgetDemand) {
 		}
 	}
 	shares := shareAcross(l.rate, groups)
-	if now.Sub(l.since) < budgetLinkGrace {
+	if now.Before(l.graceUntil) {
 		for i := range shares {
 			shares[i] = min(shares[i], using[i])
 		}
