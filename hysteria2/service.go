@@ -178,10 +178,7 @@ func (s *Service[U]) Start(conn net.PacketConn) error {
 		options.PacketCodec = NewSalamanderCodec([]byte(s.salamanderPassword))
 	}
 	options.DisableVersionNegotiationPackets = options.PacketCodec != nil
-	options.StatelessReset = options.PacketCodec == nil
-	if options.StatelessReset {
-		options.StatelessResetKey = statelessResetKey(s.userMap)
-	}
+	configureStatelessReset(&options, s.userMap, time.Now())
 	var (
 		transport *quic.Transport
 		punchConn *realm.PunchPacketConn
