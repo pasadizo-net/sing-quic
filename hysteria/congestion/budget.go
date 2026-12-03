@@ -99,6 +99,10 @@ type SharedBudget struct {
 	sent      uint64 // bytes the senders sent, without what the members hold since the last split
 	lastSplit monotime.Time
 	order     []*budgetMember // scratch of split
+
+	// link joins the budget with the budgets of other processes, nil without
+	// one. See budget_socket.go.
+	link atomic.Pointer[budgetLink]
 }
 
 // SharedBudgetStats is the state of a budget at one moment.
@@ -289,15 +293,16 @@ func (b *SharedBudget) join(m *budgetMember, now monotime.Time) (totalBefore flo
 	b.total = max(b.total, m.declared)
 	m.joined.Store(true)
 	m.share.Store(0)
-	floor := b.floor()
+	capacity := b.capacity()
+	floor := min(b.floor(), capacity)
 	var others float64
 	for _, member := range b.members {
 		others += float64(member.share.Load())
 	}
-	if free := b.total - others; free >= floor {
+	if free := capacity - others; free >= floor {
 		m.share.Store(uint64(free))
 	} else {
-		scale := (b.total - floor) / others
+		scale := (capacity - floor) / others
 		for _, member := range b.members {
 			member.share.Store(uint64(float64(member.share.Load()) * scale))
 		}
@@ -394,7 +399,7 @@ func (b *SharedBudget) split(now monotime.Time) {
 	slices.SortFunc(b.order, func(x, y *budgetMember) int {
 		return cmp.Compare(x.demand/x.weight, y.demand/y.weight)
 	})
-	left, unserved := b.total, weights
+	left, unserved := b.capacity(), weights
 	for _, member := range b.order {
 		member.next = min(member.demand, left*member.weight/unserved)
 		left -= member.next
